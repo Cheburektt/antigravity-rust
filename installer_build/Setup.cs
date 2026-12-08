@@ -467,6 +467,17 @@ namespace AntigravityRustSetup
             else
             {
                 log("SHA-256 подтверждён для antigravity-rust.exe.");
+                // Remove any stale bundled language_server.exe left over from an older full install
+                // so Antigravity Rust always uses the latest official language_server.exe.
+                if (File.Exists(lsExe))
+                {
+                    try
+                    {
+                        DeleteFileWithRetry(lsExe);
+                        log("Удалена устаревшая локальная копия language_server.exe.");
+                    }
+                    catch { }
+                }
                 string detectedLs = DetectOfficialLanguageServer();
                 if (!string.IsNullOrEmpty(detectedLs))
                     log("Найден официальный language_server.exe: " + detectedLs);

@@ -158,13 +158,9 @@ pub fn discover_language_server(override_path: Option<&Path>) -> Option<PathBuf>
     }
 
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            candidates.push(dir.join("resources").join("bin").join("language_server.exe"));
-            candidates.push(dir.join("bin").join("language_server.exe"));
-            candidates.push(dir.join("language_server.exe"));
-        }
-    }
+    // Prefer the officially installed Antigravity language_server.exe so upstream updates
+    // (e.g. 2.38.0 -> 2.39.0) are picked up automatically and never shadowed by a stale
+    // leftover binary from an older full install.
     if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
         let base = PathBuf::from(local_app).join("Programs");
         candidates.push(base.join("Antigravity").join("resources").join("bin").join("language_server.exe"));
@@ -172,6 +168,14 @@ pub fn discover_language_server(override_path: Option<&Path>) -> Option<PathBuf>
     }
     if let Ok(pf) = std::env::var("ProgramFiles") {
         candidates.push(PathBuf::from(pf).join("Antigravity").join("resources").join("bin").join("language_server.exe"));
+    }
+    // Fallback to side-by-side bundled language_server.exe (for offline/portable full installs)
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("resources").join("bin").join("language_server.exe"));
+            candidates.push(dir.join("bin").join("language_server.exe"));
+            candidates.push(dir.join("language_server.exe"));
+        }
     }
 
     // Linux / macOS fallbacks

@@ -61,10 +61,10 @@
 | :---: | :--- |
 | 1 | Аргумент командной строки `--ls-bin "<путь>"` |
 | 2 | Переменная окружения `ANTIGRAVITY_LS_BIN` |
-| 3 | Рядом с `antigravity-rust.exe` (`resources\bin\language_server.exe`) |
-| 4 | `%LOCALAPPDATA%\Programs\Antigravity\resources\bin\language_server.exe` |
-| 5 | `%LOCALAPPDATA%\Programs\antigravity\resources\bin\language_server.exe` |
-| 6 | `%ProgramFiles%\Antigravity\resources\bin\language_server.exe` |
+| 3 | `%LOCALAPPDATA%\Programs\Antigravity\resources\bin\language_server.exe` |
+| 4 | `%LOCALAPPDATA%\Programs\antigravity\resources\bin\language_server.exe` |
+| 5 | `%ProgramFiles%\Antigravity\resources\bin\language_server.exe` |
+| 6 | Рядом с `antigravity-rust.exe` (`resources\bin\language_server.exe`, fallback) |
 
 ---
 
