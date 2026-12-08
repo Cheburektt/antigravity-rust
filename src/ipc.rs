@@ -449,8 +449,37 @@ async fn dispatch_invoke(req_id: u64, channel: String, args: Vec<Value>, ctx: Ar
         "deep-link:get-stored" => {
             reply_ok(&ctx.proxy, req_id, Value::Null);
         }
-        "mic:get-access-status" | "mic:request-access" => {
+        "mic:get-access-status" => {
             reply_ok(&ctx.proxy, req_id, Value::String("granted".to_string()));
+        }
+        "mic:request-access" => {
+            reply_ok(&ctx.proxy, req_id, Value::Bool(true));
+        }
+        "mic:open-system-preferences" => {
+            #[cfg(windows)]
+            {
+                let _ = open::that("ms-settings:privacy-microphone");
+            }
+            reply_ok(&ctx.proxy, req_id, Value::Null);
+        }
+        "app:relaunch" | "updater:quit-and-install" | "computer-permissions:relaunch" => {
+            if let Ok(exe) = std::env::current_exe() {
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    const CREATE_NO_WINDOW: u32 = 0x08000000;
+                    let exe_str = exe.to_string_lossy().replace('"', "\"\"");
+                    let script = format!("timeout /t 1 /nobreak >nul & start \"\" \"{exe_str}\"");
+                    let _ = std::process::Command::new("cmd")
+                        .args(["/C", &script])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .spawn();
+                }
+            }
+            reply_ok(&ctx.proxy, req_id, Value::Null);
+            let _ = ctx
+                .proxy
+                .send_event(UserEvent::WindowCmd(WindowCommand::Close));
         }
         "ssh:get-state" => {
             reply_ok(

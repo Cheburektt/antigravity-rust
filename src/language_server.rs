@@ -1,9 +1,9 @@
-use crate::host_bridge::{generate_hex_token, APP_VERSION};
+use crate::host_bridge::{effective_app_version, generate_hex_token, set_detected_app_version};
 use crate::storage::rust_host_data_dir;
 use regex::Regex;
 use serde::Deserialize;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -19,6 +19,7 @@ use crate::ipc::UserEvent;
 const LS_API_SERVER_URL: &str = "https://generativelanguage.googleapis.com";
 const LS_CLOUD_CODE_ENDPOINT: &str = "https://daily-cloudcode-pa.googleapis.com";
 const LS_STARTUP_TIMEOUT_SECS: u64 = 60;
+const LS_RESTART_EXIT_CODE: i32 = 42;
 const MINT_MAX_WAIT_SECS: u64 = 30;
 const MINT_ATTEMPT_TIMEOUT_SECS: u64 = 5;
 const MINT_RETRY_DELAY_MS: u64 = 150;
@@ -71,36 +72,44 @@ impl LanguageServerHandle {
                 if intentional.load(Ordering::SeqCst) {
                     break;
                 }
-                let exited = {
+                let exit_code_opt = {
                     let mut g = match child_arc.lock() {
                         Ok(g) => g,
                         Err(_) => break,
                     };
                     match g.as_mut() {
                         Some(c) => match c.try_wait() {
-                            Ok(Some(_status)) => {
+                            Ok(Some(status)) => {
                                 *g = None;
-                                true
+                                Some(status.code())
                             }
-                            Ok(None) => false,
-                            Err(_) => false,
+                            Ok(None) => None,
+                            Err(_) => None,
                         },
-                        None => false,
+                        None => None,
                     }
                 };
-                if !exited || intentional.load(Ordering::SeqCst) {
+                let Some(code_opt) = exit_code_opt else {
+                    continue;
+                };
+                if intentional.load(Ordering::SeqCst) {
                     continue;
                 }
 
-                let now = Instant::now();
-                restart_times.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
-                if restart_times.len() >= 3 {
-                    eprintln!("[LS Monitor] Too many restarts in 60s; stopping auto-restart.");
-                    break;
+                let is_self_restart = code_opt == Some(LS_RESTART_EXIT_CODE);
+                if !is_self_restart {
+                    let now = Instant::now();
+                    restart_times.retain(|t| now.duration_since(*t) < Duration::from_secs(60));
+                    if restart_times.len() >= 3 {
+                        eprintln!("[LS Monitor] Too many restarts in 60s; stopping auto-restart.");
+                        break;
+                    }
+                    restart_times.push(now);
+                    eprintln!("[LS Monitor] language_server exited ({code_opt:?}); restarting in 2s...");
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                } else {
+                    eprintln!("[LS Monitor] language_server requested self-restart (code 42); restarting immediately...");
                 }
-                restart_times.push(now);
-                eprintln!("[LS Monitor] language_server exited unexpectedly; restarting in 2s...");
-                tokio::time::sleep(Duration::from_secs(2)).await;
                 if intentional.load(Ordering::SeqCst) {
                     break;
                 }
@@ -176,11 +185,59 @@ pub fn discover_language_server(override_path: Option<&Path>) -> Option<PathBuf>
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// Reads `"version"` from the sibling `resources/app.asar` package.json (if official Antigravity is installed)
+/// so minor upstream updates automatically pass the matching `--override_ide_version`.
+fn detect_version_from_sibling_asar(ls_binary: &Path) -> Option<String> {
+    let resources_dir = ls_binary.parent()?.parent()?;
+    let asar_path = resources_dir.join("app.asar");
+    let mut f = fs::File::open(asar_path).ok()?;
+    let mut prefix = [0u8; 16];
+    f.read_exact(&mut prefix).ok()?;
+    let header_size = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]) as u64;
+    let json_len = u32::from_le_bytes([prefix[12], prefix[13], prefix[14], prefix[15]]) as usize;
+    if json_len == 0 || json_len > 32 * 1024 * 1024 {
+        return None;
+    }
+    let mut hdr_buf = vec![0u8; json_len];
+    f.read_exact(&mut hdr_buf).ok()?;
+    let hdr: serde_json::Value = serde_json::from_slice(&hdr_buf).ok()?;
+    let pkg = hdr.get("files")?.get("package.json")?;
+    let offset = pkg.get("offset")?.as_str()?.parse::<u64>().ok()?;
+    let size = pkg.get("size")?.as_u64()? as usize;
+    if size == 0 || size > 1024 * 1024 {
+        return None;
+    }
+    f.seek(SeekFrom::Start(8 + header_size + offset)).ok()?;
+    let mut pkg_buf = vec![0u8; size];
+    f.read_exact(&mut pkg_buf).ok()?;
+    let pkg_json: serde_json::Value = serde_json::from_slice(&pkg_buf).ok()?;
+    pkg_json
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn extract_open_url(line: &str) -> Option<&str> {
+    let idx = line.find("ANTIGRAVITY_OPEN_URL: ")?;
+    let rest = &line[idx + "ANTIGRAVITY_OPEN_URL: ".len()..];
+    let url = rest.split_whitespace().next()?;
+    if url.starts_with("https://") || url.starts_with("http://") {
+        Some(url)
+    } else {
+        None
+    }
+}
+
 pub async fn start_language_server(
     ls_binary: PathBuf,
     host_bridge_url: &str,
     host_bridge_token: &str,
 ) -> Result<LanguageServerHandle, String> {
+    if let Some(detected) = detect_version_from_sibling_asar(&ls_binary) {
+        set_detected_app_version(detected);
+    }
+    let ide_version = effective_app_version();
     let csrf_token = generate_hex_token(32);
 
     let log_dir = rust_host_data_dir();
@@ -203,7 +260,7 @@ pub async fn start_language_server(
         "--subclient_type",
         "hub",
         "--override_ide_version",
-        APP_VERSION,
+        ide_version,
         "--override_user_agent_name",
         "antigravity",
         "--https_server_port",
@@ -224,6 +281,21 @@ pub async fn start_language_server(
     cmd.env("CHROME_DEVTOOLS_MCP_NO_CONFIG_DISCOVERY", "1");
     cmd.env("CHROME_DEVTOOLS_MCP_NO_USAGE_STATISTICS", "1");
     cmd.env("CHROME_DEVTOOLS_MCP_NO_UPDATE_CHECKS", "1");
+
+    // Forward official bundled chrome-devtools-mcp entry point if present beside language_server.exe
+    if let Some(resources_dir) = ls_binary.parent().and_then(|p| p.parent()) {
+        let mcp_js = resources_dir
+            .join("app.asar.unpacked")
+            .join("node_modules")
+            .join("chrome-devtools-mcp")
+            .join("build")
+            .join("src")
+            .join("bin")
+            .join("chrome-devtools-mcp.js");
+        if mcp_js.is_file() {
+            cmd.env("CHROME_DEVTOOLS_MCP_JS", mcp_js);
+        }
+    }
 
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -292,6 +364,9 @@ pub async fn start_language_server(
                     if let Some(m) = auth_re.find(&line) {
                         let _ = open::that(m.as_str());
                     }
+                    if let Some(u) = extract_open_url(&line) {
+                        let _ = open::that(u);
+                    }
                 }
             });
         }
@@ -333,6 +408,9 @@ pub async fn start_language_server(
                 }
                 if let Some(m) = auth_re2.find(&line) {
                     let _ = open::that(m.as_str());
+                }
+                if let Some(u) = extract_open_url(&line) {
+                    let _ = open::that(u);
                 }
             }
         });

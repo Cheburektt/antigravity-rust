@@ -1,11 +1,26 @@
 use rand::RngCore;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
-pub const APP_VERSION: &str = "2.38.0";
+pub const APP_VERSION: &str = "2.39.0";
+static DETECTED_APP_VERSION: OnceLock<String> = OnceLock::new();
+
+pub fn set_detected_app_version(ver: String) {
+    let trimmed = ver.trim();
+    if !trimmed.is_empty() {
+        let _ = DETECTED_APP_VERSION.set(trimmed.to_string());
+    }
+}
+
+pub fn effective_app_version() -> &'static str {
+    DETECTED_APP_VERSION
+        .get()
+        .map(|s| s.as_str())
+        .unwrap_or(APP_VERSION)
+}
 
 pub struct HostBridgeHandle {
     pub url: String,
@@ -230,12 +245,13 @@ async fn handle_connection(
     let is_proto = content_type.to_ascii_lowercase().contains("application/proto");
     match path {
         "/exa.host_bridge_pb.HostBridgeService/GetUpdateStatus" => {
+            let ver = effective_app_version();
             if is_proto {
-                let bytes = encode_get_update_status_proto(APP_VERSION);
+                let bytes = encode_get_update_status_proto(ver);
                 send_response(&mut stream, 200, "OK", "application/proto", &bytes).await
             } else {
                 let json = format!(
-                    r#"{{"status":{{"currentVersion":"{APP_VERSION}","latestVersion":"{APP_VERSION}","updateAvailable":false}}}}"#
+                    r#"{{"status":{{"currentVersion":"{ver}","latestVersion":"{ver}","updateAvailable":false}}}}"#
                 );
                 send_response(&mut stream, 200, "OK", "application/json", json.as_bytes()).await
             }

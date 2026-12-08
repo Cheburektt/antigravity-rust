@@ -17,7 +17,7 @@ namespace AntigravityRustSetup
     internal static class Program
     {
         internal const string AppName = "Antigravity Rust";
-        internal const string AppVersion = "2.38.0";
+        internal const string AppVersion = "2.39.0";
         internal const string UninstallKeyName = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\AntigravityRust";
         internal const string WebView2DownloadUrl = "https://go.microsoft.com/fwlink/p/?LinkId=2124703";
         internal static readonly byte[] FooterMagic = Encoding.ASCII.GetBytes("AGYRUSTSFX01"); // 12 bytes

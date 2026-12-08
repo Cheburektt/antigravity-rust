@@ -4,10 +4,10 @@
 
 # Antigravity Rust
 
-**Нативный клиент для Google Antigravity 2.38.0 на Rust + WebView2 (без Electron)**  
-*Lightweight native desktop host for Google Antigravity 2.38.0 built with Rust + WebView2 (Windows)*
+**Нативный клиент для Google Antigravity 2.39.0 на Rust + WebView2 (без Electron)**  
+*Lightweight native desktop host for Google Antigravity 2.39.0 built with Rust + WebView2 (Windows)*
 
-[![Version](https://img.shields.io/badge/Antigravity-v2.38.0-3b82f6?style=for-the-badge)](https://github.com/Cheburektt/antigravity-rust/releases)
+[![Version](https://img.shields.io/badge/Antigravity-v2.39.0-3b82f6?style=for-the-badge)](https://github.com/Cheburektt/antigravity-rust/releases)
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows)](https://github.com/Cheburektt/antigravity-rust/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=for-the-badge)](LICENSE)
@@ -74,9 +74,10 @@
 | :--- | :--- |
 | **Безрамочное окно** | Кастомный заголовок как в оригинале (`customWindowControls`), скругление DWM (`DWMWCP_ROUND`), перетаскивание, двойной клик для maximize, ресайз по всем 8 краям, встроенная иконка окна и `.exe`. |
 | **Single-Instance Lock** | Именованный Win32-мьютекс `Local\AntigravityRustSingleInstance`: повторный запуск фокусирует открытое окно вместо конфликта профиля WebView2 (отключается при `--data-dir`). |
-| **Автоперезапуск `language_server`** | Фоновый монитор: при неожиданном падении `language_server.exe` перезапускает его (до 3× за 60с), запрашивает новый `bootstrapToken` и перезагружает WebView2. |
+| **Автоперезапуск `language_server`** | Фоновый монитор: при падении `language_server.exe` перезапускает его (до 3× за 60с), при коде выхода `42` (2.39.0 self-restart) перезапускает мгновенно, запрашивает новый `bootstrapToken` и обновляет WebView2. |
+| **Автоопределение версии и MCP** | Автоматически считывает версию из `app.asar` рядом с `language_server.exe` для `--override_ide_version`, прокидывает `CHROME_DEVTOOLS_MCP_JS` и обрабатывает `ANTIGRAVITY_OPEN_URL`. |
 | **Безопасный TLS** | Самоподписанные сертификаты принимаются **строго** для loopback (`127.0.0.1`, `localhost`, `[::1]`) через `ICoreWebView2_14::add_ServerCertificateErrorDetected`; для всех внешних сайтов работает полная проверка TLS. |
-| **Файловый проводник и диалоги** | `shell:reveal-in-file-picker` (`explorer /select`), нативные диалоги выбора папок/файлов (`rfd` с привязкой к HWND), тёмное контекстное меню. |
+| **Файловый проводник, микрофон и диалоги** | `shell:reveal-in-file-picker` (`explorer /select`), `app:relaunch`, `desktopMic` (`ms-settings:privacy-microphone`), нативные диалоги (`rfd` с привязкой к HWND), тёмное контекстное меню. |
 | **Нативные уведомления** | Windows Toast Notifications через WinRT (`ToastNotificationManager`) + открытие настроек уведомлений Windows (`ms-settings:notifications`). |
 | **Модульная система аддонов** | Полностью независимый загрузчик съёмных аддонов из `%USERPROFILE%\.gemini\antigravity\rust-addons\*\addon.json` (Bearer-авторизация, SSE `/events`, прокси `agy-theme://` с `Range 206`, передача `--parent-hwnd`). Сам хост на 100% чистый. |
 
@@ -134,7 +135,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 
 ## 🇬🇧 English
 
-**Antigravity Rust** is a lightweight native Windows desktop host for **Google Antigravity v2.38.0**, written in **Rust + WebView2 (`tao` + `wry`)** to replace the heavy Electron shell (`Antigravity.exe`) while keeping the official `language_server.exe` backend completely untouched.
+**Antigravity Rust** is a lightweight native Windows desktop host for **Google Antigravity v2.39.0**, written in **Rust + WebView2 (`tao` + `wry`)** to replace the heavy Electron shell (`Antigravity.exe`) while keeping the official `language_server.exe` backend completely untouched.
 
 > **Disclaimer:** This repository and its releases do **not** include any proprietary Google binaries (`language_server.exe`). You must have official Google Antigravity installed; Antigravity Rust automatically detects and launches its `language_server.exe`.
 

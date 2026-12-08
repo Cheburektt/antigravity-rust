@@ -1,6 +1,6 @@
 /// Preload JavaScript injected into the main WebView2 before any page script executes.
-/// Implements the complete Antigravity 2.38.0 `window.*` host contract bridged to Rust
-/// over `window.ipc.postMessage(...)`.
+/// Implements the complete Antigravity 2.39.0 `window.*` host contract bridged to Rust
+/// over `window.__wry_ipc.postMessage(...)`.
 pub const PRELOAD_JS: &str = r#"
 (function () {
   if (window.__agyRustHostInitialized) return;
@@ -85,7 +85,7 @@ pub const PRELOAD_JS: &str = r#"
 
   // Expose internal helper so future Stage-2 addons (e.g. Qusa Custom UI) can hook cleanly
   window.__agyRustBridge = {
-    version: '2.38.0-rust',
+    version: '2.39.0-rust',
     invoke,
     send,
     subscribe,
@@ -149,12 +149,13 @@ pub const PRELOAD_JS: &str = r#"
   };
 
   const sshRemoteAPI = {
+    kind: 'local',
     getState: () => invoke('ssh:get-state'),
-    listHosts: () => invoke('ssh:list-hosts'),
-    connect: (opts) => invoke('ssh:connect', opts),
+    listHosts: (opts) => invoke('ssh:list-hosts', opts),
+    connect: (host, opts) => invoke('ssh:connect', host, opts),
     stopServer: () => invoke('ssh:stop-server'),
     chooseConfigFile: () => invoke('ssh:choose-config-file'),
-    forgetRecentHost: (host) => invoke('ssh:forget-recent-host', host),
+    forgetRecentHost: (entry) => invoke('ssh:forget-recent-host', entry),
     openLocalWindow: () => invoke('ssh:open-local-window'),
     takeIntent: () => invoke('ssh:take-intent'),
     onIntent: (cb) => subscribe('ssh:intent', cb),
@@ -212,6 +213,7 @@ pub const PRELOAD_JS: &str = r#"
     zoomOut: () => { void invoke('window:zoom-out'); },
     resetZoom: () => { void invoke('window:reset-zoom'); },
     openExternal: (url) => invoke('shell:open-external', url),
+    relaunchApp: () => invoke('app:relaunch'),
     revealInFilePicker: (p) => invoke('shell:reveal-in-file-picker', p),
     mcpAppViews: {
       create: (request) => invoke('mcp-app-view:create', request),
@@ -259,10 +261,13 @@ pub const PRELOAD_JS: &str = r#"
     onActiveAgents: (cb) => subscribe('computer-preview:active-agents', cb),
     getActiveAgentScopes: () => Promise.resolve([]),
     onActiveAgentScopes: (cb) => subscribe('computer-preview:active-agent-scopes', cb),
+    stopAgent: () => Promise.resolve(),
+    stopAll: () => Promise.resolve(),
+    onStoppedAll: (cb) => subscribe('computer-preview:stopped-all', cb),
     getPermissions: () => Promise.resolve({ granted: true }),
     openPermissionSettings: () => Promise.resolve(),
     closePermissionGuide: () => Promise.resolve(),
-    relaunchApp: () => Promise.resolve(),
+    relaunchApp: () => invoke('app:relaunch'),
     syncAgentAttention: () => Promise.resolve(),
     getParkedConfirmation: () => Promise.resolve(null),
     confirmParkedOp: () => Promise.resolve(),
