@@ -87,7 +87,8 @@ impl Drop for SingleInstanceGuard {
 fn acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        EnumWindows, GetWindowTextW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
+        SW_RESTORE,
     };
 
     #[link(name = "kernel32")]
@@ -99,6 +100,28 @@ fn acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> {
         ) -> *mut core::ffi::c_void;
     }
 
+    unsafe extern "system" fn enum_cb(
+        hwnd: windows_sys::Win32::Foundation::HWND,
+        lparam: isize,
+    ) -> i32 {
+        if IsWindowVisible(hwnd) == 0 {
+            return 1;
+        }
+        let mut buf = [0u16; 128];
+        let n = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+        if n > 0 {
+            let title = String::from_utf16_lossy(&buf[..n as usize]);
+            if title == "Antigravity" || title.starts_with("Antigravity (") {
+                let out_ptr = lparam as *mut windows_sys::Win32::Foundation::HWND;
+                if !out_ptr.is_null() {
+                    *out_ptr = hwnd;
+                }
+                return 0;
+            }
+        }
+        1
+    }
+
     let name_wide: Vec<u16> = "Local\\AntigravityRustSingleInstance\0".encode_utf16().collect();
     unsafe {
         let h = CreateMutexW(std::ptr::null(), 0, name_wide.as_ptr());
@@ -107,9 +130,11 @@ fn acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> {
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(h);
-            // Focus existing Antigravity window
-            let title_wide: Vec<u16> = "Antigravity\0".encode_utf16().collect();
-            let existing = FindWindowW(std::ptr::null(), title_wide.as_ptr());
+            let mut existing: windows_sys::Win32::Foundation::HWND = std::ptr::null_mut();
+            let _ = EnumWindows(
+                Some(enum_cb),
+                (&mut existing as *mut windows_sys::Win32::Foundation::HWND) as isize,
+            );
             if !existing.is_null() {
                 if IsIconic(existing) != 0 {
                     ShowWindow(existing, SW_RESTORE);

@@ -157,6 +157,7 @@ impl AddonManager {
             if let (Some(port), Some(ref token)) = (a.sidecar_port, &a.sidecar_token) {
                 let tok = token.clone();
                 let prx = proxy.clone();
+                let child_ref = Arc::clone(&a.child);
                 rt.spawn(async move {
                     let url = format!("http://127.0.0.1:{port}/events");
                     let client = match reqwest::Client::builder().no_proxy().build() {
@@ -164,6 +165,17 @@ impl AddonManager {
                         Err(_) => return,
                     };
                     loop {
+                        // Stop polling once the sidecar child has been killed or exited
+                        let alive = child_ref
+                            .lock()
+                            .ok()
+                            .and_then(|mut g| {
+                                g.as_mut().map(|c| matches!(c.try_wait(), Ok(None)))
+                            })
+                            .unwrap_or(false);
+                        if !alive {
+                            break;
+                        }
                         let resp = client
                             .get(&url)
                             .header("Authorization", format!("Bearer {tok}"))
@@ -171,12 +183,12 @@ impl AddonManager {
                             .await;
                         match resp {
                             Ok(mut r) if r.status().is_success() => {
-                                let mut buf = String::new();
+                                let mut raw_buf: Vec<u8> = Vec::new();
                                 while let Ok(Some(chunk)) = r.chunk().await {
-                                    buf.push_str(&String::from_utf8_lossy(&chunk));
-                                    while let Some(pos) = buf.find('\n') {
-                                        let line = buf[..pos].trim().to_string();
-                                        buf.drain(..=pos);
+                                    raw_buf.extend_from_slice(&chunk);
+                                    while let Some(pos) = raw_buf.iter().position(|&b| b == b'\n') {
+                                        let line_bytes: Vec<u8> = raw_buf.drain(..=pos).collect();
+                                        let line = String::from_utf8_lossy(&line_bytes).trim().to_string();
                                         if let Some(json_str) = line.strip_prefix("data:") {
                                             if let Ok(val) = serde_json::from_str::<Value>(json_str.trim()) {
                                                 if let Some(ch) = val.get("channel").and_then(|v| v.as_str()) {
@@ -442,6 +454,7 @@ async fn spawn_sidecar(
     if let Ok(cur_exe) = std::env::current_exe() {
         cmd.env("ANTIGRAVITY_RUST_EXE", cur_exe);
     }
+    cmd.env("ANTIGRAVITY_RUST_PID", std::process::id().to_string());
 
     #[cfg(windows)]
     {

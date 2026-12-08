@@ -438,7 +438,11 @@ async fn dispatch_invoke(req_id: u64, channel: String, args: Vec<Value>, ctx: Ar
                 .map(|s| {
                     let len = s.len();
                     if len > 16384 {
-                        s[len - 16384..].to_string()
+                        let mut start = len - 16384;
+                        while start < len && !s.is_char_boundary(start) {
+                            start += 1;
+                        }
+                        s[start..].to_string()
                     } else {
                         s
                     }
@@ -466,14 +470,14 @@ async fn dispatch_invoke(req_id: u64, channel: String, args: Vec<Value>, ctx: Ar
             if let Ok(exe) = std::env::current_exe() {
                 #[cfg(windows)]
                 {
-                    use std::os::windows::process::CommandExt;
-                    const CREATE_NO_WINDOW: u32 = 0x08000000;
-                    let exe_str = exe.to_string_lossy().replace('"', "\"\"");
-                    let script = format!("timeout /t 1 /nobreak >nul & start \"\" \"{exe_str}\"");
-                    let _ = std::process::Command::new("cmd")
-                        .args(["/C", &script])
-                        .creation_flags(CREATE_NO_WINDOW)
-                        .spawn();
+                    let pid = std::process::id();
+                    let exe_ps = exe.to_string_lossy().replace('\'', "''");
+                    let ps = format!(
+                        "try {{ Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue }} catch {{}}; \
+                         Start-Sleep -Milliseconds 350; \
+                         Start-Process -FilePath '{exe_ps}'"
+                    );
+                    spawn_hidden_powershell(&ps);
                 }
             }
             reply_ok(&ctx.proxy, req_id, Value::Null);
@@ -602,32 +606,74 @@ pub fn reveal_in_file_explorer(raw: &str) {
     }
 }
 
+#[cfg(windows)]
+fn base64_encode_bytes(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(b2 & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+#[cfg(windows)]
+fn spawn_hidden_powershell(script: &str) {
+    use std::os::windows::process::CommandExt;
+    let utf16_bytes: Vec<u8> = script
+        .encode_utf16()
+        .flat_map(|u| u.to_le_bytes())
+        .collect();
+    let encoded = base64_encode_bytes(&utf16_bytes);
+    let _ = Command::new("powershell.exe")
+        .args(["-NoProfile", "-WindowStyle", "Hidden", "-EncodedCommand", &encoded])
+        .creation_flags(0x08000000)
+        .spawn();
+}
+
 fn send_os_notification(title: &str, body: &str) {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        let esc = |s: &str| {
+        let esc_xml = |s: &str| {
             s.replace('&', "&amp;")
                 .replace('<', "&lt;")
                 .replace('>', "&gt;")
                 .replace('"', "&quot;")
                 .replace('\'', "&apos;")
+                .replace('\r', " ")
+                .replace('\n', " ")
         };
-        let t = esc(title);
-        let b = esc(body);
+        let t = esc_xml(title).replace('\'', "''");
+        let b = esc_xml(body).replace('\'', "''");
+        let xml_str = format!(
+            "<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{t}</text><text id=\"2\">{b}</text></binding></visual></toast>"
+        );
+        let xml_ps = xml_str.replace('\'', "''");
         let ps = format!(
             "$ErrorActionPreference='SilentlyContinue'; \
              [Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime]|Out-Null; \
              [Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom.XmlDocument,ContentType=WindowsRuntime]|Out-Null; \
              $xml=New-Object Windows.Data.Xml.Dom.XmlDocument; \
-             $xml.LoadXml('<toast><visual><binding template=\"ToastText02\"><text id=\"1\">{t}</text><text id=\"2\">{b}</text></binding></visual></toast>'); \
+             $xml.LoadXml('{xml_ps}'); \
              $toast=[Windows.UI.Notifications.ToastNotification]::new($xml); \
              [Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('Antigravity').Show($toast)"
         );
-        let _ = Command::new("powershell.exe")
-            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
-            .creation_flags(0x08000000)
-            .spawn();
+        spawn_hidden_powershell(&ps);
     }
     #[cfg(not(windows))]
     {
