@@ -1,0 +1,20 @@
+/target/
+/release-out/
+
+# Installer temporary / generated artifacts
+installer_build/payload.zip
+installer_build/SetupStub.exe
+installer_build/Setup.gen.cs
+
+# Binaries & archives
+*.exe
+*.zip
+*.log
+*.bak
+*.old
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
