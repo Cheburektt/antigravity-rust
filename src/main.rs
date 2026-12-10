@@ -27,11 +27,12 @@ use tao::window::{Icon, ResizeDirection, WindowBuilder};
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/icon_64.rgba");
 use wry::dpi::{LogicalPosition as WryLogicalPosition, LogicalSize as WryLogicalSize};
-use wry::{Rect, WebContext, WebView, WebViewBuilder};
+use wry::{PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 
 struct CliArgs {
     ls_path: Option<PathBuf>,
     data_dir: Option<PathBuf>,
+    deep_link: Option<String>,
     devtools: bool,
     self_test: bool,
     show_version: bool,
@@ -41,6 +42,7 @@ fn parse_cli() -> CliArgs {
     let mut out = CliArgs {
         ls_path: None,
         data_dir: None,
+        deep_link: None,
         devtools: false,
         self_test: false,
         show_version: false,
@@ -61,11 +63,105 @@ fn parse_cli() -> CliArgs {
             "--devtools" => out.devtools = true,
             "--self-test" => out.self_test = true,
             "--version" | "-V" => out.show_version = true,
-            _ => {}
+            other => {
+                if other.len() > 14 && other[..14].eq_ignore_ascii_case("antigravity://") {
+                    out.deep_link = Some(other.to_string());
+                }
+            }
         }
     }
     out
 }
+
+fn pending_deeplink_file() -> PathBuf {
+    rust_host_data_dir().join("pending_deeplink.txt")
+}
+
+#[cfg(windows)]
+fn register_antigravity_protocol_handler() {
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let exe_str = exe.to_string_lossy().to_string();
+    let cmd_value = format!("\"{exe_str}\" \"%1\"");
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn RegCreateKeyExW(
+            hkey: isize,
+            sub_key: *const u16,
+            reserved: u32,
+            class: *const u16,
+            options: u32,
+            sam_desired: u32,
+            security_attrs: *const core::ffi::c_void,
+            phk_result: *mut isize,
+            disposition: *mut u32,
+        ) -> i32;
+        fn RegSetValueExW(
+            hkey: isize,
+            value_name: *const u16,
+            reserved: u32,
+            val_type: u32,
+            data: *const u8,
+            cb_data: u32,
+        ) -> i32;
+        fn RegCloseKey(hkey: isize) -> i32;
+    }
+
+    const HKEY_CURRENT_USER: isize = -2147483647isize; // 0x80000001
+    const KEY_WRITE: u32 = 0x20006;
+    const REG_SZ: u32 = 1;
+
+    let set_reg_sz = |sub_key: &str, name: Option<&str>, val: &str| {
+        let sub_w: Vec<u16> = sub_key.encode_utf16().chain(std::iter::once(0)).collect();
+        let val_w: Vec<u16> = val.encode_utf16().chain(std::iter::once(0)).collect();
+        let name_w: Option<Vec<u16>> =
+            name.map(|n| n.encode_utf16().chain(std::iter::once(0)).collect());
+        let mut hkey: isize = 0;
+        let mut disp: u32 = 0;
+        unsafe {
+            if RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                sub_w.as_ptr(),
+                0,
+                std::ptr::null(),
+                0,
+                KEY_WRITE,
+                std::ptr::null(),
+                &mut hkey,
+                &mut disp,
+            ) == 0
+            {
+                let _ = RegSetValueExW(
+                    hkey,
+                    name_w.as_ref().map_or(std::ptr::null(), |w| w.as_ptr()),
+                    0,
+                    REG_SZ,
+                    val_w.as_ptr() as *const u8,
+                    (val_w.len() * 2) as u32,
+                );
+                let _ = RegCloseKey(hkey);
+            }
+        }
+    };
+
+    set_reg_sz(r"Software\Classes\antigravity", None, "URL:Antigravity Protocol");
+    set_reg_sz(r"Software\Classes\antigravity", Some("URL Protocol"), "");
+    set_reg_sz(
+        r"Software\Classes\antigravity\DefaultIcon",
+        None,
+        &format!("\"{exe_str}\",0"),
+    );
+    set_reg_sz(
+        r"Software\Classes\antigravity\shell\open\command",
+        None,
+        &cmd_value,
+    );
+}
+
+#[cfg(not(windows))]
+fn register_antigravity_protocol_handler() {}
 
 #[cfg(windows)]
 struct SingleInstanceGuard {
@@ -84,7 +180,7 @@ impl Drop for SingleInstanceGuard {
 }
 
 #[cfg(windows)]
-fn acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> {
+fn acquire_single_instance_or_focus(deep_link: Option<&str>) -> Option<SingleInstanceGuard> {
     use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GetWindowTextW, IsIconic, IsWindowVisible, SetForegroundWindow, ShowWindow,
@@ -130,6 +226,19 @@ fn acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> {
         }
         if GetLastError() == ERROR_ALREADY_EXISTS {
             let _ = CloseHandle(h);
+            if let Some(url) = deep_link {
+                let dl_path = pending_deeplink_file();
+                if let Some(parent) = dl_path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                let tmp = dl_path.with_extension(format!("tmp.{}", std::process::id()));
+                if std::fs::write(&tmp, url).is_ok() {
+                    if std::fs::rename(&tmp, &dl_path).is_err() {
+                        let _ = std::fs::write(&dl_path, url);
+                        let _ = std::fs::remove_file(&tmp);
+                    }
+                }
+            }
             let mut existing: windows_sys::Win32::Foundation::HWND = std::ptr::null_mut();
             let _ = EnumWindows(
                 Some(enum_cb),
@@ -151,7 +260,7 @@ fn acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> {
 struct SingleInstanceGuard;
 
 #[cfg(not(windows))]
-fn acquire_single_instance_or_focus() -> Option<SingleInstanceGuard> {
+fn acquire_single_instance_or_focus(_deep_link: Option<&str>) -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard)
 }
 
@@ -337,9 +446,13 @@ fn main() {
     }
 
     // Prevent duplicate instances from deadlocking on the shared WebView2 profile folder
+    // and forward incoming `antigravity://` OAuth deep links to the running Rust instance.
     let _single_instance_guard = if cli.data_dir.is_none() {
-        match acquire_single_instance_or_focus() {
-            Some(g) => Some(g),
+        match acquire_single_instance_or_focus(cli.deep_link.as_deref()) {
+            Some(g) => {
+                register_antigravity_protocol_handler();
+                Some(g)
+            }
             None => std::process::exit(0),
         }
     } else {
@@ -430,6 +543,11 @@ fn main() {
     let webview_data_dir = host_data_root.join("webview2");
     let _ = std::fs::create_dir_all(&webview_data_dir);
     let mut web_context = WebContext::new(Some(webview_data_dir));
+    let wcv_data_dir = host_data_root.join("webview2-wcv");
+    let _ = std::fs::create_dir_all(&wcv_data_dir);
+    let mut wcv_web_context = WebContext::new(Some(wcv_data_dir));
+
+    let pending_deep_link = Arc::new(std::sync::Mutex::new(cli.deep_link.clone()));
 
     let ipc_ctx = Arc::new(IpcContext {
         storage,
@@ -437,7 +555,34 @@ fn main() {
         addons: addons.clone(),
         proxy: proxy.clone(),
         ls_log_path: ls_handle.log_path.clone(),
+        pending_deep_link: Arc::clone(&pending_deep_link),
     });
+
+    // Watch for forwarded `antigravity://` deep links from second instances (e.g. Google OAuth)
+    {
+        let dl_proxy = proxy.clone();
+        let dl_store = Arc::clone(&pending_deep_link);
+        let dl_file = pending_deeplink_file();
+        rt_handle.spawn(async move {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                if let Ok(raw) = std::fs::read_to_string(&dl_file) {
+                    let _ = std::fs::remove_file(&dl_file);
+                    let url = raw.trim().to_string();
+                    if !url.is_empty() {
+                        if let Ok(mut g) = dl_store.lock() {
+                            *g = Some(url.clone());
+                        }
+                        let _ = dl_proxy.send_event(UserEvent::EmitEvent {
+                            channel: "deep-link".to_string(),
+                            payload: serde_json::Value::String(url),
+                        });
+                        let _ = dl_proxy.send_event(UserEvent::WindowCmd(WindowCommand::FocusHub));
+                    }
+                }
+            }
+        });
+    }
 
     // Combine core preload with any installed external addon preload/scripts
     let mut init_script = String::from(preload::PRELOAD_JS);
@@ -474,6 +619,15 @@ fn main() {
     let ipc_ctx_handler = Arc::clone(&ipc_ctx);
     let rt_ipc = rt_handle.clone();
 
+    let plugin_http_client = Arc::new(
+        reqwest::Client::builder()
+            .danger_accept_invalid_certs(true)
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .expect("create plugin proxy HTTP client"),
+    );
+
     let mut builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_url(&start_url)
         .with_background_color((18, 18, 22, 255))
@@ -499,7 +653,7 @@ fn main() {
                 None => build_http_response(404, "text/plain", b"Not Found".to_vec()),
             }
         })
-        .with_custom_protocol("plugin".into(), move |_id, req| {
+        .with_asynchronous_custom_protocol("plugin".into(), move |_id, req, responder| {
             let host = req.uri().host().unwrap_or("").to_string();
             let path_and_q = req
                 .uri()
@@ -509,30 +663,130 @@ fn main() {
                 .to_string();
             let origin = match proto_plugin.lookup_extension_origin(&host) {
                 Some(o) => o,
-                None => return build_http_response(404, "text/plain", b"Unknown plugin".to_vec()),
+                None => {
+                    responder.respond(build_http_response(404, "text/plain", b"Unknown plugin".to_vec()));
+                    return;
+                }
             };
-            let target = format!("{}{}", origin.trim_end_matches('/'), path_and_q);
-            let fetched = rt_plugin.block_on(async move {
-                let client = reqwest::Client::builder()
-                    .danger_accept_invalid_certs(true)
-                    .no_proxy()
-                    .build()
-                    .ok()?;
-                let resp = client.get(&target).send().await.ok()?;
-                let status = resp.status().as_u16();
-                let ct = resp
-                    .headers()
-                    .get("content-type")
-                    .and_then(|v| v.to_str().ok())
-                    .unwrap_or("application/octet-stream")
-                    .to_string();
-                let bytes = resp.bytes().await.ok()?.to_vec();
-                Some((status, ct, bytes))
-            });
-            match fetched {
-                Some((status, ct, bytes)) => build_http_response(status, &ct, bytes),
-                None => build_http_response(502, "text/plain", b"Plugin proxy error".to_vec()),
+            // `extensions:send-authorities` sends `K.baseUrl` which ALREADY includes `/?token=...`!
+            // Strip path/query down to pure `scheme://host[:port]` (exact match to Electron `sidecar.origin`),
+            // otherwise concatenating `path_and_q` produces `/?token=X/?token=X` -> 401 unauthorized!
+            let origin_trimmed = match reqwest::Url::parse(&origin) {
+                Ok(u) => {
+                    let scheme = u.scheme();
+                    let h = u.host_str().unwrap_or("127.0.0.1");
+                    match u.port() {
+                        Some(p) => format!("{scheme}://{h}:{p}"),
+                        None => format!("{scheme}://{h}"),
+                    }
+                }
+                Err(_) => origin.trim_end_matches('/').to_string(),
+            };
+            let target = format!("{origin_trimmed}{path_and_q}");
+            let method = reqwest::Method::from_bytes(req.method().as_str().as_bytes())
+                .unwrap_or(reqwest::Method::GET);
+            let body = req.body().to_vec();
+            let mut req_headers: Vec<(String, String)> = Vec::new();
+            let mut incoming_cookie: Option<String> = None;
+            for (k, v) in req.headers() {
+                let name = k.as_str();
+                if name.eq_ignore_ascii_case("host")
+                    || name.eq_ignore_ascii_case("content-length")
+                    || name.eq_ignore_ascii_case("origin")
+                {
+                    continue;
+                }
+                if name.eq_ignore_ascii_case("cookie") {
+                    if let Ok(val) = v.to_str() {
+                        incoming_cookie = Some(val.to_string());
+                    }
+                    continue;
+                }
+                if let Ok(val) = v.to_str() {
+                    req_headers.push((name.to_string(), val.to_string()));
+                }
             }
+            let stored_cookie = proto_plugin.get_extension_cookie_header(&host);
+            let merged_cookie = match (stored_cookie, incoming_cookie) {
+                (Some(a), Some(b)) if !b.is_empty() => Some(format!("{a}; {b}")),
+                (Some(a), _) => Some(a),
+                (None, Some(b)) if !b.is_empty() => Some(b),
+                _ => None,
+            };
+
+            let client = Arc::clone(&plugin_http_client);
+            let proto = proto_plugin.clone();
+            rt_plugin.spawn(async move {
+                let mut rb = client.request(method, &target);
+                for (k, v) in req_headers {
+                    rb = rb.header(&k, &v);
+                }
+                if let Some(cookie_hdr) = merged_cookie {
+                    rb = rb.header("cookie", cookie_hdr);
+                }
+                if !body.is_empty() {
+                    rb = rb.body(body);
+                }
+                let resp = match rb.send().await {
+                    Ok(r) => r,
+                    Err(_) => {
+                        responder.respond(build_http_response(
+                            502,
+                            "text/plain",
+                            b"Plugin proxy error".to_vec(),
+                        ));
+                        return;
+                    }
+                };
+
+                let status = resp.status().as_u16();
+                let mut set_cookies = Vec::new();
+                for val in resp.headers().get_all("set-cookie") {
+                    if let Ok(s) = val.to_str() {
+                        set_cookies.push(s.to_string());
+                    }
+                }
+                if !set_cookies.is_empty() {
+                    proto.store_extension_cookies(&host, &set_cookies);
+                }
+
+                let mut out_builder = http::Response::builder().status(status);
+                let is_redirect = matches!(status, 301 | 302 | 303 | 307 | 308);
+                for (k, v) in resp.headers() {
+                    let name = k.as_str();
+                    if name.eq_ignore_ascii_case("transfer-encoding")
+                        || name.eq_ignore_ascii_case("connection")
+                        || name.eq_ignore_ascii_case("content-length")
+                        || name.eq_ignore_ascii_case("set-cookie")
+                    {
+                        continue;
+                    }
+                    if is_redirect && name.eq_ignore_ascii_case("location") {
+                        if let Ok(loc) = v.to_str() {
+                            let rewritten = if loc.starts_with(&origin_trimmed) {
+                                let suffix = &loc[origin_trimmed.len()..];
+                                let suffix = if suffix.is_empty() { "/" } else { suffix };
+                                format!("plugin://{host}{suffix}")
+                            } else if loc.starts_with('/') && !loc.starts_with("//") {
+                                format!("plugin://{host}{loc}")
+                            } else {
+                                loc.to_string()
+                            };
+                            out_builder = out_builder.header("location", rewritten);
+                            continue;
+                        }
+                    }
+                    if let Ok(val) = v.to_str() {
+                        out_builder = out_builder.header(name, val);
+                    }
+                }
+
+                let bytes = resp.bytes().await.map(|b| b.to_vec()).unwrap_or_default();
+                let http_resp = out_builder
+                    .body(Cow::Owned(bytes))
+                    .unwrap_or_else(|_| build_http_response(500, "text/plain", b"Response build error".to_vec()));
+                responder.respond(http_resp);
+            });
         })
         .with_ipc_handler(move |req| {
             handle_ipc_message(req.body().clone(), Arc::clone(&ipc_ctx_handler), rt_ipc.clone());
@@ -696,6 +950,10 @@ fn main() {
                         );
                     }
                     WindowCommand::FocusHub => {
+                        if window.is_minimized() {
+                            window.set_minimized(false);
+                        }
+                        window.set_focus();
                         let _ = main_webview.focus();
                     }
                     WindowCommand::SetTitle(title) => {
@@ -733,29 +991,89 @@ fn main() {
                     }
                 },
                 UserEvent::WcvCmd(cmd) => match cmd {
-                    WcvCommand::Acquire { req_id, url } => {
-                        let id = format!("wcv-{}", next_wcv_id);
+                    WcvCommand::Acquire { req_id, tab_key, url } => {
+                        let wc_id = next_wcv_id;
                         next_wcv_id += 1;
+                        let id = tab_key
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or_else(|| format!("wcv-{wc_id}"));
                         let initial = url.unwrap_or_else(|| "about:blank".to_string());
-                        let child_res = WebViewBuilder::new()
-                            .with_url(&initial)
-                            .with_visible(false)
-                            .with_bounds(Rect {
-                                position: WryLogicalPosition::new(0.0, 0.0).into(),
-                                size: WryLogicalSize::new(1.0, 1.0).into(),
-                            })
-                            .build_as_child(&window);
-                        match child_res {
-                            Ok(wv) => {
-                                child_wcvs.insert(id.clone(), wv);
-                                reply_ok(
-                                    &proxy,
-                                    req_id,
-                                    serde_json::json!({ "id": id, "webContentsId": next_wcv_id }),
-                                );
+                        if let Some(existing) = child_wcvs.get(&id) {
+                            if initial != "about:blank" {
+                                let _ = existing.load_url(&initial);
                             }
-                            Err(e) => {
-                                ipc::reply_err(&proxy, req_id, &format!("wcv acquire failed: {e}"));
+                            reply_ok(
+                                &proxy,
+                                req_id,
+                                serde_json::json!({
+                                    "tabKey": id,
+                                    "id": id,
+                                    "webContentsId": wc_id,
+                                    "url": initial,
+                                    "title": "",
+                                    "isLoading": false,
+                                    "canGoBack": false,
+                                    "canGoForward": false
+                                }),
+                            );
+                        } else {
+                            let load_proxy = proxy.clone();
+                            let load_tab_key = id.clone();
+                            let child_res = WebViewBuilder::new_with_web_context(&mut wcv_web_context)
+                                .with_url(&initial)
+                                .with_visible(false)
+                                .with_bounds(Rect {
+                                    position: WryLogicalPosition::new(0.0, 0.0).into(),
+                                    size: WryLogicalSize::new(1.0, 1.0).into(),
+                                })
+                                .with_on_page_load_handler(move |event, loaded_url| {
+                                    let emit_ev = |ev_type: &str, is_loading: bool| {
+                                        let _ = load_proxy.send_event(UserEvent::EmitEvent {
+                                            channel: "wcv:guest-event".to_string(),
+                                            payload: serde_json::json!({
+                                                "type": ev_type,
+                                                "tabKey": load_tab_key,
+                                                "webContentsId": wc_id,
+                                                "url": loaded_url,
+                                                "title": "",
+                                                "isLoading": is_loading,
+                                                "canGoBack": true,
+                                                "canGoForward": true
+                                            }),
+                                        });
+                                    };
+                                    match event {
+                                        PageLoadEvent::Started => emit_ev("did-start-loading", true),
+                                        PageLoadEvent::Finished => {
+                                            emit_ev("did-navigate", false);
+                                            emit_ev("dom-ready", false);
+                                            emit_ev("did-finish-load", false);
+                                            emit_ev("did-stop-loading", false);
+                                        }
+                                    }
+                                })
+                                .build_as_child(&window);
+                            match child_res {
+                                Ok(wv) => {
+                                    child_wcvs.insert(id.clone(), wv);
+                                    reply_ok(
+                                        &proxy,
+                                        req_id,
+                                        serde_json::json!({
+                                            "tabKey": id,
+                                            "id": id,
+                                            "webContentsId": wc_id,
+                                            "url": initial,
+                                            "title": "",
+                                            "isLoading": false,
+                                            "canGoBack": false,
+                                            "canGoForward": false
+                                        }),
+                                    );
+                                }
+                                Err(e) => {
+                                    ipc::reply_err(&proxy, req_id, &format!("wcv acquire failed: {e}"));
+                                }
                             }
                         }
                     }

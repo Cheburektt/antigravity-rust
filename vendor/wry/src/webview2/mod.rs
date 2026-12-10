@@ -216,7 +216,7 @@ impl InnerWebView {
 
     unsafe { RegisterClassExW(&class) };
 
-    let mut window_styles = WS_CHILD | WS_CLIPCHILDREN;
+    let mut window_styles = WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS;
     if attributes.visible {
       window_styles |= WS_VISIBLE;
     }
@@ -335,6 +335,23 @@ impl InnerWebView {
       };
 
       options.set_scroll_bar_style(scroll_bar_style);
+
+      // Register custom protocols natively with WebView2 (secure + authority component + wildcard origins)
+      // so `plugin://<authority>/...` and `agy-favicon://...` work natively in iframes/fetch/CSS/JS.
+      if !attributes.custom_protocols.is_empty() {
+        let mut scheme_regs: Vec<Option<ICoreWebView2CustomSchemeRegistration>> =
+          Vec::with_capacity(attributes.custom_protocols.len());
+        let wildcard = HSTRING::from("*");
+        for scheme_name in attributes.custom_protocols.keys() {
+          let reg: ICoreWebView2CustomSchemeRegistration =
+            CoreWebView2CustomSchemeRegistration::new(scheme_name.clone()).into();
+          let _ = reg.SetTreatAsSecure(true);
+          let _ = reg.SetHasAuthorityComponent(true);
+          let _ = reg.SetAllowedOrigins(1, &PCWSTR(wildcard.as_ptr()));
+          scheme_regs.push(Some(reg));
+        }
+        options.set_scheme_registrations(scheme_regs);
+      }
 
       CreateCoreWebView2EnvironmentWithOptions(
         PCWSTR::null(),
@@ -871,23 +888,25 @@ impl InnerWebView {
     token: &mut EventRegistrationToken,
   ) -> Result<()> {
     for name in attributes.custom_protocols.keys() {
-      // WebView2 supports non-standard protocols only on Windows 10+, so we have to use this workaround
-      // See https://github.com/MicrosoftEdge/WebView2Feedback/issues/73
+      // Register both the wry workaround filter (`http://<name>.localhost/*`) AND the native
+      // custom scheme filter (`<name>://*`) so standard custom-scheme URLs like `plugin://<auth>/...`
+      // are intercepted directly in iframes, subresources, and fetch calls.
       let work_around_uri = work_around_uri_prefix(http_or_https, name);
-      let filter = HSTRING::from(format!("{work_around_uri}*"));
+      let filters = [
+        HSTRING::from(format!("{work_around_uri}*")),
+        HSTRING::from(format!("{name}://*")),
+      ];
 
-      // If WebView2 version is high enough, use the new API to add the filter to allow Shared Workers and
-      // iframes to work with custom protocols
-      // See https://github.com/MicrosoftEdge/WebView2Feedback/issues/1114
-      if let Ok(webview_22) = webview.cast::<ICoreWebView2_22>() {
-        webview_22.AddWebResourceRequestedFilterWithRequestSourceKinds(
-          &filter,
-          COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
-          COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
-        )?;
-      } else {
-        // Fallback to the old API
-        webview.AddWebResourceRequestedFilter(&filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+      for filter in &filters {
+        if let Ok(webview_22) = webview.cast::<ICoreWebView2_22>() {
+          webview_22.AddWebResourceRequestedFilterWithRequestSourceKinds(
+            filter,
+            COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL,
+            COREWEBVIEW2_WEB_RESOURCE_REQUEST_SOURCE_KINDS_ALL,
+          )?;
+        } else {
+          webview.AddWebResourceRequestedFilter(filter, COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL)?;
+        }
       }
     }
 
@@ -919,7 +938,13 @@ impl InnerWebView {
 
         if let Some((custom_protocol, custom_protocol_handler)) = custom_protocols
           .iter()
-          .find(|(protocol, _)| is_work_around_uri(&uri, http_or_https, protocol))
+          .find(|(protocol, _)| {
+            is_work_around_uri(&uri, http_or_https, protocol)
+              || uri
+                .get(..protocol.len() + 3)
+                .map(|p| p.eq_ignore_ascii_case(&original_uri_prefix(protocol)))
+                .unwrap_or(false)
+          })
         {
           let request = match Self::prepare_request(http_or_https, custom_protocol, &webview_request, &uri)
           {
@@ -1415,6 +1440,18 @@ impl InnerWebView {
           false => SW_HIDE,
         },
       );
+
+      if visible && self.is_child {
+        let _ = SetWindowPos(
+          self.hwnd,
+          Some(HWND_TOP),
+          0,
+          0,
+          0,
+          0,
+          SWP_ASYNCWINDOWPOS | SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE,
+        );
+      }
 
       self.controller.SetIsVisible(visible)?;
     }

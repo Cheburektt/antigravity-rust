@@ -215,9 +215,9 @@ pub const PRELOAD_JS: &str = r#"
     openExternal: (url) => invoke('shell:open-external', url),
     relaunchApp: () => invoke('app:relaunch'),
     revealInFilePicker: (p) => invoke('shell:reveal-in-file-picker', p),
-    mcpAppViews: {
-      create: (request) => invoke('mcp-app-view:create', request),
-    },
+    // NOTE: Do NOT expose mcpAppViews on WebView2/wry: when present, main.js mounts an
+    // Electron-only <webview> element that never fires `dom-ready` in WebView2 and times out
+    // after 15s. Omitting it makes main.js use its standard Chromium <iframe> SafeContentFrame.
     wcvBrowser: wcvBrowserAPI,
     getDefaultDownloadDirectory: () => invoke('dialog:get-default-download-dir'),
     selectDownloadDirectory: () => invoke('dialog:select-download-dir'),

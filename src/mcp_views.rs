@@ -16,6 +16,8 @@ pub struct McpViewEntry {
 pub struct ProtocolRegistry {
     /// `plugin://<authority>/...` -> sidecar origin (`http://127.0.0.1:<port>`)
     pub extension_authorities: Arc<RwLock<HashMap<String, String>>>,
+    /// Per-authority cookie jar for sidecar gateways (`authority` -> (`cookie_name` -> `cookie_value`))
+    pub extension_cookies: Arc<RwLock<HashMap<String, HashMap<String, String>>>>,
     /// `agy-mcp-app://h-<id>/` and `agy-mcp-app://a-<id>/`
     pub mcp_views: Arc<RwLock<HashMap<String, McpViewEntry>>>,
     /// `agy-favicon://<token>/` -> (mime, bytes)
@@ -36,6 +38,43 @@ impl ProtocolRegistry {
             .read()
             .ok()
             .and_then(|g| g.get(authority).cloned())
+    }
+
+    pub fn store_extension_cookies(&self, authority: &str, set_cookies: &[String]) {
+        if set_cookies.is_empty() {
+            return;
+        }
+        if let Ok(mut g) = self.extension_cookies.write() {
+            let jar = g.entry(authority.to_string()).or_default();
+            for raw in set_cookies {
+                let first_part = raw.split(';').next().unwrap_or("").trim();
+                if let Some((k, v)) = first_part.split_once('=') {
+                    let key = k.trim();
+                    let val = v.trim();
+                    if !key.is_empty() {
+                        if val.is_empty() {
+                            jar.remove(key);
+                        } else {
+                            jar.insert(key.to_string(), val.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn get_extension_cookie_header(&self, authority: &str) -> Option<String> {
+        let g = self.extension_cookies.read().ok()?;
+        let jar = g.get(authority)?;
+        if jar.is_empty() {
+            return None;
+        }
+        let joined = jar
+            .iter()
+            .map(|(k, v)| format!("{k}={v}"))
+            .collect::<Vec<_>>()
+            .join("; ");
+        Some(joined)
     }
 
     pub fn create_mcp_view(

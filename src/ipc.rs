@@ -41,6 +41,7 @@ pub enum WindowCommand {
 pub enum WcvCommand {
     Acquire {
         req_id: u64,
+        tab_key: Option<String>,
         url: Option<String>,
     },
     Show {
@@ -94,6 +95,7 @@ pub struct IpcContext {
     pub addons: AddonManager,
     pub proxy: EventLoopProxy<UserEvent>,
     pub ls_log_path: PathBuf,
+    pub pending_deep_link: Arc<std::sync::Mutex<Option<String>>>,
 }
 
 pub fn reply_ok(proxy: &EventLoopProxy<UserEvent>, id: u64, value: Value) {
@@ -327,14 +329,23 @@ async fn dispatch_invoke(req_id: u64, channel: String, args: Vec<Value>, ctx: Ar
 
         // --- Embedded WCV Browser Views ---
         "wcv:acquire" => {
+            let tab_key = args
+                .first()
+                .and_then(|v| v.get("tabKey").or_else(|| v.get("id")))
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
             let url = args
                 .first()
-                .and_then(|v| v.get("url"))
+                .and_then(|v| v.get("initialUrl").or_else(|| v.get("url")))
                 .and_then(|v| v.as_str())
                 .map(|s| s.to_string());
             let _ = ctx
                 .proxy
-                .send_event(UserEvent::WcvCmd(WcvCommand::Acquire { req_id, url }));
+                .send_event(UserEvent::WcvCmd(WcvCommand::Acquire {
+                    req_id,
+                    tab_key,
+                    url,
+                }));
         }
         "wcv:show" => {
             let id = args.first().and_then(|v| v.as_str()).unwrap_or("").to_string();
@@ -451,7 +462,16 @@ async fn dispatch_invoke(req_id: u64, channel: String, args: Vec<Value>, ctx: Ar
             reply_ok(&ctx.proxy, req_id, Value::String(tail));
         }
         "deep-link:get-stored" => {
-            reply_ok(&ctx.proxy, req_id, Value::Null);
+            let stored = ctx
+                .pending_deep_link
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take());
+            reply_ok(
+                &ctx.proxy,
+                req_id,
+                stored.map(Value::String).unwrap_or(Value::Null),
+            );
         }
         "mic:get-access-status" => {
             reply_ok(&ctx.proxy, req_id, Value::String("granted".to_string()));
