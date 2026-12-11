@@ -51,6 +51,38 @@ impl LanguageServerHandle {
         }
     }
 
+    #[cfg(windows)]
+    pub fn set_process_priority(&self, above_normal: bool) {
+        let pid = match self.child.lock().ok().and_then(|g| g.as_ref().and_then(|c| c.id())) {
+            Some(id) => id,
+            None => return,
+        };
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> isize;
+            fn SetPriorityClass(hprocess: isize, priority_class: u32) -> i32;
+            fn CloseHandle(handle: isize) -> i32;
+        }
+        const PROCESS_SET_INFORMATION: u32 = 0x0200;
+        const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+        let cls = if above_normal {
+            ABOVE_NORMAL_PRIORITY_CLASS
+        } else {
+            NORMAL_PRIORITY_CLASS
+        };
+        unsafe {
+            let h = OpenProcess(PROCESS_SET_INFORMATION, 0, pid);
+            if h != 0 {
+                let _ = SetPriorityClass(h, cls);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub fn set_process_priority(&self, _above_normal: bool) {}
+
     /// Background supervisor: if `language_server.exe` exits unexpectedly (not intentional shutdown),
     /// restarts it (up to 3 times per 60s window, 2s cooldown), mints a fresh bootstrap token,
     /// and navigates the main WebView2 to the new local URL.
@@ -364,8 +396,10 @@ pub async fn start_language_server(
 
     #[cfg(windows)]
     {
-        const CREATE_NO_WINDOW: u32 = 0x08000000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+        // Start language_server with ABOVE_NORMAL during boot; host drops it back to NORMAL once UI finishes loading
+        cmd.creation_flags(CREATE_NO_WINDOW | ABOVE_NORMAL_PRIORITY_CLASS);
     }
 
     let mut child = cmd

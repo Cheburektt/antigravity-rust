@@ -19,6 +19,8 @@ pub enum UserEvent {
     NavigateMain(String),
     BackendReady,
     BackendError(String),
+    StartupPhaseFinished,
+    IdleMemoryTrim(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -28,6 +30,7 @@ pub enum WindowCommand {
     Unmaximize,
     ToggleMaximize,
     Close,
+    Quit,
     ToggleDevTools,
     ZoomDelta(f64),
     ZoomReset,
@@ -505,7 +508,7 @@ async fn dispatch_invoke(req_id: u64, channel: String, args: Vec<Value>, ctx: Ar
             reply_ok(&ctx.proxy, req_id, Value::Null);
             let _ = ctx
                 .proxy
-                .send_event(UserEvent::WindowCmd(WindowCommand::Close));
+                .send_event(UserEvent::WindowCmd(WindowCommand::Quit));
         }
         "ssh:get-state" => {
             reply_ok(

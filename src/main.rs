@@ -7,6 +7,7 @@ mod language_server;
 mod mcp_views;
 mod preload;
 mod storage;
+mod tray;
 
 use crate::addons::AddonManager;
 use crate::host_bridge::{start_host_bridge, HostBridgeHandle, APP_VERSION};
@@ -17,11 +18,13 @@ use crate::language_server::{
 };
 use crate::mcp_views::ProtocolRegistry;
 use crate::storage::{load_window_state, rust_host_data_dir, save_window_state, StorageManager, WindowState};
+use crate::tray::{spawn_tray, TrayGuard};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -67,6 +70,73 @@ fn trim_host_working_set() {
 
 #[cfg(not(windows))]
 fn trim_host_working_set() {}
+
+#[cfg(windows)]
+fn set_current_process_priority(above_normal: bool) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetPriorityClass(hprocess: isize, priority_class: u32) -> i32;
+    }
+    const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
+    const ABOVE_NORMAL_PRIORITY_CLASS: u32 = 0x0000_8000;
+    let cls = if above_normal {
+        ABOVE_NORMAL_PRIORITY_CLASS
+    } else {
+        NORMAL_PRIORITY_CLASS
+    };
+    unsafe {
+        let _ = SetPriorityClass(GetCurrentProcess(), cls);
+    }
+}
+
+#[cfg(not(windows))]
+fn set_current_process_priority(_above_normal: bool) {}
+
+/// Enables/disables Windows 11 EcoQoS (Efficiency Mode) for the lightweight event-driven Rust host
+/// after startup finishes so it stays on efficiency cores with minimal power/CPU footprint.
+#[cfg(windows)]
+fn set_current_process_eco_qos(enable: bool) {
+    #[repr(C)]
+    struct ProcessPowerThrottlingState {
+        version: u32,
+        control_mask: u32,
+        state_mask: u32,
+    }
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessInformation(
+            hprocess: isize,
+            info_class: u32,
+            info: *const core::ffi::c_void,
+            info_size: u32,
+        ) -> i32;
+    }
+    const PROCESS_POWER_THROTTLING: u32 = 4;
+    const PROCESS_POWER_THROTTLING_CURRENT_VERSION: u32 = 1;
+    const PROCESS_POWER_THROTTLING_EXECUTION_SPEED: u32 = 0x1;
+    let state = ProcessPowerThrottlingState {
+        version: PROCESS_POWER_THROTTLING_CURRENT_VERSION,
+        control_mask: PROCESS_POWER_THROTTLING_EXECUTION_SPEED,
+        state_mask: if enable {
+            PROCESS_POWER_THROTTLING_EXECUTION_SPEED
+        } else {
+            0
+        },
+    };
+    unsafe {
+        let _ = SetProcessInformation(
+            GetCurrentProcess(),
+            PROCESS_POWER_THROTTLING,
+            &state as *const ProcessPowerThrottlingState as *const core::ffi::c_void,
+            std::mem::size_of::<ProcessPowerThrottlingState>() as u32,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn set_current_process_eco_qos(_enable: bool) {}
 
 #[cfg(windows)]
 fn set_webview_mem_low(wv: &WebView, low: bool) {
@@ -246,7 +316,10 @@ fn acquire_single_instance_or_focus(deep_link: Option<&str>) -> Option<SingleIns
             b_initial_owner: i32,
             lp_name: *const u16,
         ) -> *mut core::ffi::c_void;
+        fn OpenEventW(desired_access: u32, inherit_handle: i32, lp_name: *const u16) -> isize;
+        fn SetEvent(h_event: isize) -> i32;
     }
+    const EVENT_MODIFY_STATE: u32 = 0x0002;
 
     unsafe extern "system" fn enum_cb(
         hwnd: windows_sys::Win32::Foundation::HWND,
@@ -291,6 +364,13 @@ fn acquire_single_instance_or_focus(deep_link: Option<&str>) -> Option<SingleIns
                     }
                 }
             }
+            // Instantly wake the primary instance (including when hidden in system tray)
+            let wake_name: Vec<u16> = "Local\\AntigravityRustWakeEvent\0".encode_utf16().collect();
+            let wake_ev = OpenEventW(EVENT_MODIFY_STATE, 0, wake_name.as_ptr());
+            if wake_ev != 0 {
+                let _ = SetEvent(wake_ev);
+                let _ = CloseHandle(wake_ev as *mut core::ffi::c_void);
+            }
             let mut existing: windows_sys::Win32::Foundation::HWND = std::ptr::null_mut();
             let _ = EnumWindows(
                 Some(enum_cb),
@@ -314,6 +394,60 @@ struct SingleInstanceGuard;
 #[cfg(not(windows))]
 fn acquire_single_instance_or_focus(_deep_link: Option<&str>) -> Option<SingleInstanceGuard> {
     Some(SingleInstanceGuard)
+}
+
+#[cfg(windows)]
+fn spawn_wake_event_listener(
+    proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+    pending_deep_link: Arc<Mutex<Option<String>>>,
+) {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateEventW(
+            attrs: *const core::ffi::c_void,
+            manual_reset: i32,
+            initial_state: i32,
+            lp_name: *const u16,
+        ) -> isize;
+        fn WaitForSingleObject(handle: isize, millis: u32) -> u32;
+    }
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    const WAIT_OBJECT_0: u32 = 0;
+
+    std::thread::spawn(move || unsafe {
+        let name: Vec<u16> = "Local\\AntigravityRustWakeEvent\0".encode_utf16().collect();
+        let ev = CreateEventW(std::ptr::null(), 0, 0, name.as_ptr());
+        if ev == 0 {
+            return;
+        }
+        let dl_file = pending_deeplink_file();
+        loop {
+            if WaitForSingleObject(ev, INFINITE) != WAIT_OBJECT_0 {
+                break;
+            }
+            if let Ok(raw) = std::fs::read_to_string(&dl_file) {
+                let _ = std::fs::remove_file(&dl_file);
+                let url = raw.trim().to_string();
+                if !url.is_empty() {
+                    if let Ok(mut g) = pending_deep_link.lock() {
+                        *g = Some(url.clone());
+                    }
+                    let _ = proxy.send_event(UserEvent::EmitEvent {
+                        channel: "deep-link".to_string(),
+                        payload: serde_json::Value::String(url),
+                    });
+                }
+            }
+            let _ = proxy.send_event(UserEvent::WindowCmd(WindowCommand::FocusHub));
+        }
+    });
+}
+
+#[cfg(not(windows))]
+fn spawn_wake_event_listener(
+    _proxy: tao::event_loop::EventLoopProxy<UserEvent>,
+    _pending_deep_link: Arc<Mutex<Option<String>>>,
+) {
 }
 
 #[cfg(windows)]
@@ -512,6 +646,9 @@ fn main() {
     };
 
     let boot_t0 = Instant::now();
+    // Phase 1 (Startup Boost): maximum safe responsiveness during initial load
+    set_current_process_priority(true);
+    set_current_process_eco_qos(false);
 
     let ls_bin = match discover_language_server(cli.ls_path.as_deref()) {
         Some(p) => p,
@@ -743,7 +880,34 @@ fn main() {
         builder = builder.with_url(url);
     }
 
+    // Trigger Phase 2 (Low-Consumption Steady State) 12s after main UI page load finishes,
+    // with a 25s fallback in case the initial load event is skipped.
+    let boot_settle_scheduled = Arc::new(AtomicBool::new(false));
+    {
+        let fallback_proxy = proxy.clone();
+        rt_handle.spawn(async move {
+            tokio::time::sleep(Duration::from_secs(25)).await;
+            let _ = fallback_proxy.send_event(UserEvent::StartupPhaseFinished);
+        });
+    }
+
+    let load_settle_flag = Arc::clone(&boot_settle_scheduled);
+    let load_settle_rt = rt_handle.clone();
+    let load_settle_proxy = proxy.clone();
+
     builder = builder
+        .with_on_page_load_handler(move |event, url| {
+            if matches!(event, PageLoadEvent::Finished)
+                && url.starts_with("https://127.0.0.1:")
+                && !load_settle_flag.swap(true, Ordering::SeqCst)
+            {
+                let p = load_settle_proxy.clone();
+                load_settle_rt.spawn(async move {
+                    tokio::time::sleep(Duration::from_secs(12)).await;
+                    let _ = p.send_event(UserEvent::StartupPhaseFinished);
+                });
+            }
+        })
         .with_new_window_req_handler(|url| {
             if url.starts_with("https://") || url.starts_with("http://") {
                 let _ = open::that(&url);
@@ -961,7 +1125,16 @@ fn main() {
     let mut zoom_factor: f64 = 1.0;
     let mut child_wcvs: HashMap<String, WebView> = HashMap::new();
     let mut next_wcv_id: u64 = 1;
+    let mut startup_phase_done = false;
+    let mut is_window_focused = true;
+    let mut focus_gen: u64 = 0;
     let persist_window_state = cli.data_dir.is_none();
+    let mut tray_guard: Option<TrayGuard> = if persist_window_state {
+        spawn_wake_event_listener(proxy.clone(), Arc::clone(&pending_deep_link));
+        Some(spawn_tray(proxy.clone()))
+    } else {
+        None
+    };
     let mut last_normal_state = WindowState {
         width: win_state.width.clamp(800, 3840),
         height: win_state.height.clamp(600, 2160),
@@ -975,9 +1148,21 @@ fn main() {
 
         match event {
             Event::WindowEvent { event, .. } => match event {
-                WindowEvent::Focused(true) => {
-                    // Restore normal memory target when returning from minimized state
-                    set_webview_mem_low(&main_webview, false);
+                WindowEvent::Focused(focused) => {
+                    is_window_focused = focused;
+                    focus_gen = focus_gen.wrapping_add(1);
+                    if focused {
+                        set_webview_mem_low(&main_webview, false);
+                    } else if startup_phase_done {
+                        // Delayed idle memory trim (45s): quick Alt-Tab stays instant with zero JIT eviction,
+                        // while leaving the app in background >45s drops WebView2 into Low memory mode.
+                        let gen = focus_gen;
+                        let idle_proxy = proxy.clone();
+                        rt_handle.spawn(async move {
+                            tokio::time::sleep(Duration::from_secs(45)).await;
+                            let _ = idle_proxy.send_event(UserEvent::IdleMemoryTrim(gen));
+                        });
+                    }
                 }
                 WindowEvent::CloseRequested => {
                     if persist_window_state {
@@ -994,21 +1179,38 @@ fn main() {
                         save_window_state(&last_normal_state);
                     }
                     storage_shutdown.flush_sync();
-                    child_wcvs.clear();
-                    addons.kill_all();
-                    if let Some(ls) = ls_guard.take() {
-                        ls.kill_sync();
-                    }
-                    if let Some(mut hb) = hb_guard.take() {
-                        hb.shutdown();
-                    }
-                    if let Ok(mut g) = backend_slot.lock() {
-                        if let Some(Ok((mut hb, ls, _, _))) = g.take() {
+                    if tray_guard.is_some() {
+                        // Hide to system tray: keeps language_server warm for instant (<0.2s) reopen
+                        is_window_focused = false;
+                        focus_gen = focus_gen.wrapping_add(1);
+                        window.set_visible(false);
+                        set_webview_mem_low(&main_webview, true);
+                        for wv in child_wcvs.values() {
+                            set_webview_mem_low(wv, true);
+                        }
+                        set_current_process_priority(false);
+                        set_current_process_eco_qos(true);
+                        if let Some(ref ls) = ls_guard {
+                            ls.set_process_priority(false);
+                        }
+                        trim_host_working_set();
+                    } else {
+                        child_wcvs.clear();
+                        addons.kill_all();
+                        if let Some(ls) = ls_guard.take() {
                             ls.kill_sync();
+                        }
+                        if let Some(mut hb) = hb_guard.take() {
                             hb.shutdown();
                         }
+                        if let Ok(mut g) = backend_slot.lock() {
+                            if let Some(Ok((mut hb, ls, _, _))) = g.take() {
+                                ls.kill_sync();
+                                hb.shutdown();
+                            }
+                        }
+                        *control_flow = ControlFlow::Exit;
                     }
-                    *control_flow = ControlFlow::Exit;
                 }
                 WindowEvent::Resized(_) => {
                     let is_max = window.is_maximized();
@@ -1055,6 +1257,34 @@ fn main() {
                         .show();
                     *control_flow = ControlFlow::Exit;
                 }
+                UserEvent::StartupPhaseFinished => {
+                    if !startup_phase_done {
+                        startup_phase_done = true;
+                        // Phase 2 (Low-Consumption Steady State): drop startup CPU boost, put Rust host in EcoQoS
+                        set_current_process_priority(false);
+                        set_current_process_eco_qos(true);
+                        if let Some(ref ls) = ls_guard {
+                            ls.set_process_priority(false);
+                        }
+                        trim_host_working_set();
+                        if window.is_minimized() {
+                            set_webview_mem_low(&main_webview, true);
+                        } else if !is_window_focused {
+                            let gen = focus_gen;
+                            let idle_proxy = proxy.clone();
+                            rt_handle.spawn(async move {
+                                tokio::time::sleep(Duration::from_secs(45)).await;
+                                let _ = idle_proxy.send_event(UserEvent::IdleMemoryTrim(gen));
+                            });
+                        }
+                    }
+                }
+                UserEvent::IdleMemoryTrim(gen) => {
+                    if startup_phase_done && !is_window_focused && gen == focus_gen {
+                        set_webview_mem_low(&main_webview, true);
+                        trim_host_working_set();
+                    }
+                }
                 UserEvent::EvalJs(js) => {
                     let _ = main_webview.evaluate_script(&js);
                 }
@@ -1069,6 +1299,8 @@ fn main() {
                 }
                 UserEvent::WindowCmd(cmd) => match cmd {
                     WindowCommand::Minimize => {
+                        is_window_focused = false;
+                        focus_gen = focus_gen.wrapping_add(1);
                         set_webview_mem_low(&main_webview, true);
                         trim_host_working_set();
                         window.set_minimized(true);
@@ -1117,6 +1349,55 @@ fn main() {
                             save_window_state(&last_normal_state);
                         }
                         storage_shutdown.flush_sync();
+                        if tray_guard.is_some() {
+                            // Hide to system tray: keeps language_server warm for instant (<0.2s) reopen
+                            is_window_focused = false;
+                            focus_gen = focus_gen.wrapping_add(1);
+                            window.set_visible(false);
+                            set_webview_mem_low(&main_webview, true);
+                            for wv in child_wcvs.values() {
+                                set_webview_mem_low(wv, true);
+                            }
+                            set_current_process_priority(false);
+                            set_current_process_eco_qos(true);
+                            if let Some(ref ls) = ls_guard {
+                                ls.set_process_priority(false);
+                            }
+                            trim_host_working_set();
+                        } else {
+                            child_wcvs.clear();
+                            addons.kill_all();
+                            if let Some(ls) = ls_guard.take() {
+                                ls.kill_sync();
+                            }
+                            if let Some(mut hb) = hb_guard.take() {
+                                hb.shutdown();
+                            }
+                            if let Ok(mut g) = backend_slot.lock() {
+                                if let Some(Ok((mut hb, ls, _, _))) = g.take() {
+                                    ls.kill_sync();
+                                    hb.shutdown();
+                                }
+                            }
+                            *control_flow = ControlFlow::Exit;
+                        }
+                    }
+                    WindowCommand::Quit => {
+                        if persist_window_state {
+                            let is_max = window.is_maximized();
+                            if !is_max {
+                                let size = window.inner_size().to_logical::<u32>(window.scale_factor());
+                                let pos = window.outer_position().ok();
+                                last_normal_state.width = size.width.max(800);
+                                last_normal_state.height = size.height.max(600);
+                                last_normal_state.x = pos.map(|p| p.x);
+                                last_normal_state.y = pos.map(|p| p.y);
+                            }
+                            last_normal_state.maximized = is_max;
+                            save_window_state(&last_normal_state);
+                        }
+                        storage_shutdown.flush_sync();
+                        tray_guard = None;
                         child_wcvs.clear();
                         addons.kill_all();
                         if let Some(ls) = ls_guard.take() {
@@ -1154,9 +1435,12 @@ fn main() {
                         );
                     }
                     WindowCommand::FocusHub => {
+                        window.set_visible(true);
                         if window.is_minimized() {
                             window.set_minimized(false);
                         }
+                        is_window_focused = true;
+                        focus_gen = focus_gen.wrapping_add(1);
                         set_webview_mem_low(&main_webview, false);
                         window.set_focus();
                         let _ = main_webview.focus();

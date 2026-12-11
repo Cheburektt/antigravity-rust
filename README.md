@@ -37,15 +37,15 @@
 
 | Метрика | Официальный Electron (`Antigravity.exe`) | Antigravity Rust (`antigravity-rust.exe`) | Разница |
 | :--- | :---: | :---: | :---: |
-| **Размер бинарника хоста** | `235.3 МБ` | **`4.78 МБ`** | **в 49× меньше** |
-| **Размер установщика** | `~150+ МБ` | **`2.32 МБ`** (Lite SFX) | **в 65× меньше** |
-| **Появление окна** | `649 мс` | **`45 мс`** | **в 14× быстрее** |
-| **Готовность окна + WebView/Renderer + LS** | `~1140 мс` | **`531 мс`** (параллельный старт) | **в 2.1× быстрее** |
-| **RAM главного процесса хоста** | `106.9 МБ` Private / `151.1 МБ` WorkingSet | **`10.2 МБ`** Private / **`14.9 МБ`** WorkingSet | **в 10× меньше** |
-| **Суммарная RAM оболочки (без `language_server`, со всеми плагинами)** | `973.8 МБ` WorkingSet (`8` процессов) | **`832.6 МБ`** WorkingSet (`~555 МБ` до загрузки плагинов) | **`-141 МБ` в работе, ниже в свёрнутом виде (`Low`)** |
-| **CPU хоста в простое** | периодические пробуждения Node/Electron | **`~0.0%`** (событийный Win32 + Tokio) | без поллинга |
+| **Размер бинарника хоста** | `235.3 МБ` | **`4.83 МБ`** | **в 49× меньше** |
+| **Размер установщика** | `~150+ МБ` | **`2.33 МБ`** (Lite SFX) | **в 64× меньше** |
+| **Появление окна / повторное из трея** | `649 мс` / перезапуск | **`40–45 мс`** / **`~0.1–0.2 с`** из трея | **в 15× быстрее** |
+| **Готовность окна + WebView/Renderer + LS** | `~1140 мс` | **`531–553 мс`** (параллельный старт + `AboveNormal` буст) | **в 2.1× быстрее** |
+| **RAM главного процесса хоста** | `106.9 МБ` Private / `151.1 МБ` WorkingSet | **`~10 МБ`** Private / **`5–15 МБ`** WorkingSet (в EcoQoS) | **в 10–30× меньше** |
+| **Суммарная RAM оболочки (без `language_server`, со всеми плагинами)** | `973.8 МБ` WorkingSet (`8` процессов) | **`832.6 МБ`** WorkingSet (`~555 МБ` до плагинов, `Low` в трее/фоне) | **`-141 МБ` в работе, ниже в фоне/трее** |
+| **CPU хоста в простое** | периодические пробуждения Node/Electron | **`~0.0%`** (Win32 + Tokio + Windows 11 EcoQoS) | без поллинга |
 
-> *Примечание: официальный бэкенд `language_server.exe` от Google одинаковый в обеих версиях (`~700–1900 МБ` в зависимости от открытых чатов и индексации) и в таблицу оболочки отдельно не входит. В активном окне WebView2 работает без урезания V8 и дискового кэша для максимальной отзывчивости, а при сворачивании окна автоматически переходит в режим `SetMemoryUsageTargetLevel(Low)` и сжимает WorkingSet хоста.*
+> *Примечание: официальный бэкенд `language_server.exe` от Google одинаковый в обеих версиях (`~700–1900 МБ` в зависимости от открытых чатов и индексации) и в таблицу оболочки отдельно не входит. Во время загрузки оба процесса получают приоритет `AboveNormal`, а после загрузки автоматически возвращаются в `Normal`, хост переходит в Windows 11 EcoQoS (`~5 МБ` WorkingSet), а WebView2 уходит в `MemoryUsageLevel::Low` при сворачивании, скрытии в трей или простое в фоне >45 секунд (короткий Alt-Tab кэш не сбрасывает).*
 
 ---
 
@@ -54,7 +54,7 @@
 | Шаг | Действие | Пояснение |
 | :---: | :--- | :--- |
 | **1** | Установи официальный **Google Antigravity** (если ещё не установлен) | Нужен только его официальный `language_server.exe`. Все чаты и логин хранятся в общем `%APPDATA%\Antigravity`. |
-| **2** | Скачай и запусти [**`Antigravity_Rust_Setup.exe`**](https://github.com/Cheburektt/antigravity-rust/releases/latest) (`2.32 МБ`) | Поставит `antigravity-rust.exe` в `%LOCALAPPDATA%\Programs\AntigravityRust`, создаст ярлыки на Рабочем столе и в «Пуске», а также `Uninstall.exe` для чистого удаления. |
+| **2** | Скачай и запусти [**`Antigravity_Rust_Setup.exe`**](https://github.com/Cheburektt/antigravity-rust/releases/latest) (`2.33 МБ`) | Поставит `antigravity-rust.exe` в `%LOCALAPPDATA%\Programs\AntigravityRust`, создаст ярлыки на Рабочем столе и в «Пуске», а также `Uninstall.exe` для чистого удаления. |
 
 *Если Windows SmartScreen покажет предупреждение о неподписанном файле — нажми **«Подробнее» → «Выполнить в любом случае»**, либо собери проект сам из исходников ниже.*
 
@@ -75,7 +75,8 @@
 
 | Компонент | Реализация |
 | :--- | :--- |
-| **Параллельный запуск и баланс RAM/отзывчивости** | Окно (`45 мс`) и WebView2 инициализируются одновременно с `language_server.exe` и `/auth/mint` без двойной навигации (`531 мс`); неблокирующий `StorageManager` с фоновой склейкой записей; отключены `SpareRendererForSitePerProcess`, `BackForwardCache` и фоновые сервисы Edge, ленивый `wcv_web_context`, `SetMemoryUsageTargetLevel(Low)` при сворачивании (без сброса кэша при Alt-Tab). |
+| **Двухфазный старт и баланс RAM/отзывчивости** | Во время загрузки хост и `language_server` получают `AboveNormal` без EcoQoS (`40 мс` окно, `~530–550 мс` параллельный старт без двойной навигации); после загрузки — `Normal` + Windows 11 EcoQoS на хост (`~5 МБ` WorkingSet), неблокирующий `StorageManager`, умный 45-секундный `Low`-таймер WebView2 в фоне, отключение `SpareRendererForSitePerProcess` / `BackForwardCache` и ленивый `wcv_web_context`. |
+| **Нативный системный трей (Win32)** | Кнопка `×` прячет окно в трей (`Shell_NotifyIconW`, WebView2 сразу в `Low` + EcoQoS) без убийства `language_server`; ЛКМ по иконке в трее или повторный клик по ярлыку (`Local\AntigravityRustWakeEvent`) мгновенно (`~0.1–0.2 с`) открывает готовые чаты; ПКМ → «Открыть Antigravity» / «Выход». |
 | **Безрамочное окно** | Кастомный заголовок как в оригинале (`customWindowControls`), скругление DWM (`DWMWCP_ROUND`), перетаскивание, двойной клик для maximize, ресайз по всем 8 краям, встроенная иконка окна и `.exe`. |
 | **Single-Instance Lock** | Именованный Win32-мьютекс `Local\AntigravityRustSingleInstance`: повторный запуск фокусирует открытое окно вместо конфликта профиля WebView2 (отключается при `--data-dir`). |
 | **Автоперезапуск `language_server`** | Фоновый монитор: при падении `language_server.exe` перезапускает его (до 3× за 60с), при коде выхода `42` (2.39.0 self-restart) перезапускает мгновенно, запрашивает новый `bootstrapToken` и обновляет WebView2. |
@@ -107,7 +108,8 @@
 | `src/language_server.rs` | Автопоиск, запуск, передача `host_bridge_token` через `stdin`, `POST /auth/mint` и автоперезапуск при краше |
 | `src/host_bridge.rs` | Локальный `HostBridgeService` (`GetUpdateStatus` / `ApplyUpdate`, JSON + Protobuf, Bearer-авторизация) |
 | `src/ipc.rs`, `src/preload.rs` | Мост `window.*` API (`nativeStorage`, `dialog`, `shell`, `electronNative`, `wcvBrowser`, `mcpAppViews`, WinRT Toast) |
-| `src/storage.rs` | Атомарная работа с общим `%APPDATA%\Antigravity\app_storage.json` и `%APPDATA%\AntigravityRust\window_state.json` |
+| `src/storage.rs` | Неблокирующий `StorageManager` с фоновым коалесирующим сбросом `%APPDATA%\Antigravity\app_storage.json` и `window_state.json` |
+| `src/tray.rs` | Нативный системный трей Win32 (`Shell_NotifyIconW`, меню «Открыть Antigravity» / «Выход», автовосстановление при перезапуске Explorer) |
 | `src/addons.rs` | Универсальный загрузчик внешних сайдкар-аддонов (`addon.json`, HTTP/SSE-прокси, `agy-theme://`) |
 | `src/mcp_views.rs` | Реестр дочерних `wcv` WebView2 и протоколов `agy-mcp-app://`, `plugin://`, `agy-favicon://` |
 | `vendor/wry/` | Локальный патч `wry` (`window.__wry_ipc` вместо конфликтующего `window.ipc` + loopback-only TLS hook) |
@@ -147,18 +149,19 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 
 | Metric | Official Electron (`Antigravity.exe`) | Antigravity Rust (`antigravity-rust.exe`) |
 | :--- | :---: | :---: |
-| **Host Binary Size** | `235.3 MB` | **`4.78 MB`** (`2.32 MB` Lite Installer) |
-| **Window First Paint / Ready** | `649 ms` / `~1140 ms` | **`45 ms`** / **`531 ms`** (parallel single-nav boot) |
-| **Main Host Process RAM** | `106.9 MB` Private (`151.1 MB` WorkingSet) | **`10.2 MB`** Private (**`14.9 MB`** WorkingSet) |
-| **Total Shell RAM (excl. `language_server`, active w/ plugins)** | `973.8 MB` WorkingSet (`8` procs) | **`832.6 MB`** WorkingSet (`~555 MB` before plugins; `Low` when minimized) |
-| **Idle Host CPU** | Periodic Node/Electron wakeups | **`~0.0%`** (event-driven Win32 + Tokio) |
+| **Host Binary Size** | `235.3 MB` | **`4.83 MB`** (`2.33 MB` Lite Installer) |
+| **Window First Paint / Tray Reopen** | `649 ms` / cold restart | **`40–45 ms`** / **`~0.1–0.2 s`** from tray |
+| **Window + WebView + LS Ready** | `~1140 ms` | **`531–553 ms`** (parallel boot + `AboveNormal` boost) |
+| **Main Host Process RAM** | `106.9 MB` Private (`151.1 MB` WorkingSet) | **`~10 MB`** Private (**`5–15 MB`** WorkingSet in EcoQoS) |
+| **Total Shell RAM (excl. `language_server`, active w/ plugins)** | `973.8 MB` WorkingSet (`8` procs) | **`832.6 MB`** WorkingSet (`~555 MB` before plugins; `Low` in tray/idle) |
+| **Idle Host CPU** | Periodic Node/Electron wakeups | **`~0.0%`** (Win32 + Tokio + Windows 11 EcoQoS) |
 
-> *Both clients run the exact same official Google `language_server.exe` backend (`~700–1900 MB` depending on active chats), excluded from the shell totals above. Active UI runs with unthrottled V8 heap & disk bytecode cache plus non-blocking async storage writes for native snappiness; when minimized, WebView2 switches to `SetMemoryUsageTargetLevel(Low)` and trims the host working set.*
+> *Both clients run the exact same official Google `language_server.exe` backend (`~700–1900 MB` depending on active chats), excluded from the shell totals above. During startup, host & `language_server` get `AboveNormal` priority; after load completes, they drop to `Normal`, the host enables Windows 11 EcoQoS (`~5 MB` WorkingSet), and closing (`×`) hides to the native Win32 system tray (`MemoryUsageLevel::Low`) for instant `<0.2s` reopen (use tray right-click → Quit to exit completely).*
 
 ### ⚡ Quick Start (Windows 10/11 x64)
 
 1. Install official **Google Antigravity** (required for its `language_server.exe`).
-2. Download and run [**`Antigravity_Rust_Setup.exe`**](https://github.com/Cheburektt/antigravity-rust/releases/latest) (`2.32 MB`).
+2. Download and run [**`Antigravity_Rust_Setup.exe`**](https://github.com/Cheburektt/antigravity-rust/releases/latest) (`2.33 MB`).
 3. Launch **Antigravity Rust** from the Desktop or Start Menu — your existing login, chats, and settings in `%APPDATA%\Antigravity` are picked up automatically.
 
 ### 🔨 Build From Source
