@@ -2,7 +2,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{mpsc, Arc, Mutex, RwLock};
 use std::thread;
 use std::time::Duration;
 
@@ -37,10 +37,16 @@ pub fn rust_host_data_dir() -> PathBuf {
     base.join("AntigravityRust")
 }
 
+enum FlushMsg {
+    Snapshot(HashMap<String, String>),
+    Sync(mpsc::Sender<()>),
+}
+
 #[derive(Clone)]
 pub struct StorageManager {
     path: PathBuf,
     cache: Arc<RwLock<HashMap<String, String>>>,
+    flush_tx: Arc<Mutex<mpsc::Sender<FlushMsg>>>,
 }
 
 impl StorageManager {
@@ -49,14 +55,49 @@ impl StorageManager {
         let _ = fs::create_dir_all(&dir);
         let path = dir.join("app_storage.json");
         let initial = Self::load_from_disk(&path);
+        let (tx, rx) = mpsc::channel::<FlushMsg>();
+        let writer_path = path.clone();
+        thread::spawn(move || {
+            while let Ok(msg) = rx.recv() {
+                match msg {
+                    FlushMsg::Snapshot(mut latest) => {
+                        // Coalesce any rapid burst of updates into a single atomic disk write
+                        let mut sync_waiters = Vec::new();
+                        while let Ok(next) = rx.try_recv() {
+                            match next {
+                                FlushMsg::Snapshot(snap) => latest = snap,
+                                FlushMsg::Sync(done) => sync_waiters.push(done),
+                            }
+                        }
+                        let _ = Self::write_atomic(&writer_path, &latest);
+                        for w in sync_waiters {
+                            let _ = w.send(());
+                        }
+                    }
+                    FlushMsg::Sync(done) => {
+                        let _ = done.send(());
+                    }
+                }
+            }
+        });
         Self {
             path,
             cache: Arc::new(RwLock::new(initial)),
+            flush_tx: Arc::new(Mutex::new(tx)),
         }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn flush_sync(&self) {
+        let (done_tx, done_rx) = mpsc::channel();
+        if let Ok(tx) = self.flush_tx.lock() {
+            if tx.send(FlushMsg::Sync(done_tx)).is_ok() {
+                let _ = done_rx.recv_timeout(Duration::from_secs(2));
+            }
+        }
     }
 
     fn load_from_disk(path: &Path) -> HashMap<String, String> {
@@ -109,7 +150,9 @@ impl StorageManager {
             guard.clone()
         };
 
-        Self::write_atomic(&self.path, &snapshot)?;
+        if let Ok(tx) = self.flush_tx.lock() {
+            let _ = tx.send(FlushMsg::Snapshot(snapshot));
+        }
         Ok(applied)
     }
 

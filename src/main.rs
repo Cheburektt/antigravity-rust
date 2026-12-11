@@ -33,11 +33,11 @@ use wry::dpi::{LogicalPosition as WryLogicalPosition, LogicalSize as WryLogicalS
 use wry::{MemoryUsageLevel, WebViewBuilderExtWindows, WebViewExtWindows};
 use wry::{PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 
-/// Lean Chromium flags for WebView2: disables spare idle renderers, BackForwardCache,
-/// background Edge telemetry/components/SmartScreen/Translate/MediaRouter, caps renderer
-/// process proliferation and disk/media caches, and sets a 512MB V8 GC soft ceiling.
+/// Balanced Chromium flags for WebView2: eliminates idle spare renderers, BackForwardCache,
+/// and Edge consumer background bloat (SmartScreen/Translate/MediaRouter/OptimizationHints)
+/// WITHOUT throttling V8 heap, disk bytecode cache, or renderer parallelism so UI stays snappy.
 #[cfg(windows)]
-const LEAN_WEBVIEW_ARGS: &str = concat!(
+const BALANCED_WEBVIEW_ARGS: &str = concat!(
     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,LiveCaption,BackForwardCache,SpareRendererForSitePerProcess ",
     "--renderer-process-limit=2 ",
     "--disable-background-networking ",
@@ -46,9 +46,7 @@ const LEAN_WEBVIEW_ARGS: &str = concat!(
     "--disable-sync ",
     "--no-first-run ",
     "--no-default-browser-check ",
-    "--disk-cache-size=33554432 ",
-    "--media-cache-size=16777216 ",
-    "--js-flags=--max-old-space-size=512"
+    "--media-cache-size=16777216"
 );
 
 #[cfg(windows)]
@@ -529,15 +527,16 @@ fn main() {
         }
     };
 
-    // Compact 2-thread Tokio runtime (instead of num_cpus threads) for localhost HTTP/IPC relays
+    // Balanced 4-thread Tokio runtime: tiny footprint with zero IPC/plugin/HostBridge queueing
     let rt = tokio::runtime::Builder::new_multi_thread()
-        .worker_threads(2)
+        .worker_threads(4)
         .enable_all()
         .build()
         .expect("tokio runtime");
     let rt_handle = rt.handle().clone();
 
     let storage = StorageManager::open_default();
+    let storage_shutdown = storage.clone();
     let protocols = ProtocolRegistry::default();
     let win_state = load_window_state();
 
@@ -734,15 +733,14 @@ fn main() {
 
     #[cfg(windows)]
     {
-        builder = builder.with_additional_browser_args(LEAN_WEBVIEW_ARGS);
+        builder = builder.with_additional_browser_args(BALANCED_WEBVIEW_ARGS);
     }
 
+    // Do NOT load a dummy `with_html(...)` page when backend is still booting:
+    // native `with_background_color((18, 18, 22, 255))` already paints dark immediately,
+    // avoiding a double cross-origin navigation & renderer swap when `BackendReady` fires.
     if let Some(ref url) = initial_start_url {
         builder = builder.with_url(url);
-    } else {
-        builder = builder.with_html(
-            "<!doctype html><html><body style=\"margin:0;background:#121216\"></body></html>",
-        );
     }
 
     builder = builder
@@ -977,11 +975,9 @@ fn main() {
 
         match event {
             Event::WindowEvent { event, .. } => match event {
-                WindowEvent::Focused(focused) => {
-                    set_webview_mem_low(&main_webview, !focused);
-                    if !focused {
-                        trim_host_working_set();
-                    }
+                WindowEvent::Focused(true) => {
+                    // Restore normal memory target when returning from minimized state
+                    set_webview_mem_low(&main_webview, false);
                 }
                 WindowEvent::CloseRequested => {
                     if persist_window_state {
@@ -997,6 +993,7 @@ fn main() {
                         last_normal_state.maximized = is_max;
                         save_window_state(&last_normal_state);
                     }
+                    storage_shutdown.flush_sync();
                     child_wcvs.clear();
                     addons.kill_all();
                     if let Some(ls) = ls_guard.take() {
@@ -1119,6 +1116,7 @@ fn main() {
                             last_normal_state.maximized = is_max;
                             save_window_state(&last_normal_state);
                         }
+                        storage_shutdown.flush_sync();
                         child_wcvs.clear();
                         addons.kill_all();
                         if let Some(ls) = ls_guard.take() {
@@ -1240,7 +1238,7 @@ fn main() {
                                 });
                             #[cfg(windows)]
                             {
-                                child_builder = child_builder.with_additional_browser_args(LEAN_WEBVIEW_ARGS);
+                                child_builder = child_builder.with_additional_browser_args(BALANCED_WEBVIEW_ARGS);
                             }
                             let child_res = child_builder
                                 .with_on_page_load_handler(move |event, loaded_url| {

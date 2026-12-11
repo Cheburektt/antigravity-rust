@@ -37,15 +37,15 @@
 
 | Метрика | Официальный Electron (`Antigravity.exe`) | Antigravity Rust (`antigravity-rust.exe`) | Разница |
 | :--- | :---: | :---: | :---: |
-| **Размер бинарника хоста** | `235.3 МБ` | **`4.75 МБ`** | **в 49.5× меньше** |
-| **Размер установщика** | `~150+ МБ` | **`2.31 МБ`** (Lite SFX) | **в 65× меньше** |
-| **Появление окна** | `649 мс` | **`43 мс`** | **в 15× быстрее** |
-| **Готовность окна + WebView/Renderer + LS** | `~1140 мс` | **`627 мс`** (параллельный старт) | **в 1.8× быстрее** |
-| **RAM главного процесса хоста** | `106.9 МБ` Private / `151.1 МБ` WorkingSet | **`9.6 МБ`** Private / **`8.8 МБ`** WorkingSet | **в 11–17× меньше** |
-| **Суммарная RAM оболочки (без `language_server`)** | `587.0 МБ` Private / `973.8 МБ` WorkingSet (`8` процессов) | **`411.4 МБ`** Private / **`554.7 МБ`** WorkingSet (`1` Rust + `6` WebView2) | **`-30%` Private / `-43%` WorkingSet** |
-| **CPU хоста в простое** | периодические пробуждения Node/Electron | **`~0.0%`** (событийный Win32 + 2-поточный Tokio) | без поллинга |
+| **Размер бинарника хоста** | `235.3 МБ` | **`4.78 МБ`** | **в 49× меньше** |
+| **Размер установщика** | `~150+ МБ` | **`2.32 МБ`** (Lite SFX) | **в 65× меньше** |
+| **Появление окна** | `649 мс` | **`45 мс`** | **в 14× быстрее** |
+| **Готовность окна + WebView/Renderer + LS** | `~1140 мс` | **`531 мс`** (параллельный старт) | **в 2.1× быстрее** |
+| **RAM главного процесса хоста** | `106.9 МБ` Private / `151.1 МБ` WorkingSet | **`10.2 МБ`** Private / **`14.9 МБ`** WorkingSet | **в 10× меньше** |
+| **Суммарная RAM оболочки (без `language_server`, со всеми плагинами)** | `973.8 МБ` WorkingSet (`8` процессов) | **`832.6 МБ`** WorkingSet (`~555 МБ` до загрузки плагинов) | **`-141 МБ` в работе, ниже в свёрнутом виде (`Low`)** |
+| **CPU хоста в простое** | периодические пробуждения Node/Electron | **`~0.0%`** (событийный Win32 + Tokio) | без поллинга |
 
-> *Примечание: официальный бэкенд `language_server.exe` от Google одинаковый в обеих версиях (`~700–1400 МБ` в зависимости от открытых чатов и индексации) и в таблицу оболочки отдельно не входит. При сворачивании или потере фокуса Antigravity Rust дополнительно переводит WebView2 в режим `SetMemoryUsageTargetLevel(Low)` и сжимает WorkingSet хоста.*
+> *Примечание: официальный бэкенд `language_server.exe` от Google одинаковый в обеих версиях (`~700–1900 МБ` в зависимости от открытых чатов и индексации) и в таблицу оболочки отдельно не входит. В активном окне WebView2 работает без урезания V8 и дискового кэша для максимальной отзывчивости, а при сворачивании окна автоматически переходит в режим `SetMemoryUsageTargetLevel(Low)` и сжимает WorkingSet хоста.*
 
 ---
 
@@ -54,7 +54,7 @@
 | Шаг | Действие | Пояснение |
 | :---: | :--- | :--- |
 | **1** | Установи официальный **Google Antigravity** (если ещё не установлен) | Нужен только его официальный `language_server.exe`. Все чаты и логин хранятся в общем `%APPDATA%\Antigravity`. |
-| **2** | Скачай и запусти [**`Antigravity_Rust_Setup.exe`**](https://github.com/Cheburektt/antigravity-rust/releases/latest) (`2.31 МБ`) | Поставит `antigravity-rust.exe` в `%LOCALAPPDATA%\Programs\AntigravityRust`, создаст ярлыки на Рабочем столе и в «Пуске», а также `Uninstall.exe` для чистого удаления. |
+| **2** | Скачай и запусти [**`Antigravity_Rust_Setup.exe`**](https://github.com/Cheburektt/antigravity-rust/releases/latest) (`2.32 МБ`) | Поставит `antigravity-rust.exe` в `%LOCALAPPDATA%\Programs\AntigravityRust`, создаст ярлыки на Рабочем столе и в «Пуске», а также `Uninstall.exe` для чистого удаления. |
 
 *Если Windows SmartScreen покажет предупреждение о неподписанном файле — нажми **«Подробнее» → «Выполнить в любом случае»**, либо собери проект сам из исходников ниже.*
 
@@ -75,7 +75,7 @@
 
 | Компонент | Реализация |
 | :--- | :--- |
-| **Параллельный запуск и экономия RAM** | Окно (`43 мс`) и WebView2 инициализируются одновременно с `language_server.exe` и `/auth/mint` (`627 мс`); отключены `SpareRendererForSitePerProcess`, `BackForwardCache` и фоновые сервисы Edge (`--renderer-process-limit=2`), ленивый `wcv_web_context`, динамический `SetMemoryUsageTargetLevel(Low)` в фоне и `SetProcessWorkingSetSize`. |
+| **Параллельный запуск и баланс RAM/отзывчивости** | Окно (`45 мс`) и WebView2 инициализируются одновременно с `language_server.exe` и `/auth/mint` без двойной навигации (`531 мс`); неблокирующий `StorageManager` с фоновой склейкой записей; отключены `SpareRendererForSitePerProcess`, `BackForwardCache` и фоновые сервисы Edge, ленивый `wcv_web_context`, `SetMemoryUsageTargetLevel(Low)` при сворачивании (без сброса кэша при Alt-Tab). |
 | **Безрамочное окно** | Кастомный заголовок как в оригинале (`customWindowControls`), скругление DWM (`DWMWCP_ROUND`), перетаскивание, двойной клик для maximize, ресайз по всем 8 краям, встроенная иконка окна и `.exe`. |
 | **Single-Instance Lock** | Именованный Win32-мьютекс `Local\AntigravityRustSingleInstance`: повторный запуск фокусирует открытое окно вместо конфликта профиля WebView2 (отключается при `--data-dir`). |
 | **Автоперезапуск `language_server`** | Фоновый монитор: при падении `language_server.exe` перезапускает его (до 3× за 60с), при коде выхода `42` (2.39.0 self-restart) перезапускает мгновенно, запрашивает новый `bootstrapToken` и обновляет WebView2. |
@@ -147,18 +147,18 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 
 | Metric | Official Electron (`Antigravity.exe`) | Antigravity Rust (`antigravity-rust.exe`) |
 | :--- | :---: | :---: |
-| **Host Binary Size** | `235.3 MB` | **`4.75 MB`** (`2.31 MB` Lite Installer) |
-| **Window First Paint / Ready** | `649 ms` / `~1140 ms` | **`43 ms`** / **`627 ms`** (parallel boot) |
-| **Main Host Process RAM** | `106.9 MB` Private (`151.1 MB` WorkingSet) | **`9.6 MB`** Private (**`8.8 MB`** WorkingSet) |
-| **Total Shell RAM (excl. `language_server`)** | `587.0 MB` Private / `973.8 MB` WorkingSet (`8` procs) | **`411.4 MB`** Private / **`554.7 MB`** WorkingSet (`7` procs) |
-| **Idle Host CPU** | Periodic Node/Electron wakeups | **`~0.0%`** (event-driven Win32 + 2-thread Tokio) |
+| **Host Binary Size** | `235.3 MB` | **`4.78 MB`** (`2.32 MB` Lite Installer) |
+| **Window First Paint / Ready** | `649 ms` / `~1140 ms` | **`45 ms`** / **`531 ms`** (parallel single-nav boot) |
+| **Main Host Process RAM** | `106.9 MB` Private (`151.1 MB` WorkingSet) | **`10.2 MB`** Private (**`14.9 MB`** WorkingSet) |
+| **Total Shell RAM (excl. `language_server`, active w/ plugins)** | `973.8 MB` WorkingSet (`8` procs) | **`832.6 MB`** WorkingSet (`~555 MB` before plugins; `Low` when minimized) |
+| **Idle Host CPU** | Periodic Node/Electron wakeups | **`~0.0%`** (event-driven Win32 + Tokio) |
 
-> *Both clients run the exact same official Google `language_server.exe` backend (`~700–1400 MB` depending on active chats), excluded from the shell totals above. When minimized or unfocused, Antigravity Rust switches WebView2 to `SetMemoryUsageTargetLevel(Low)` and trims the host working set.*
+> *Both clients run the exact same official Google `language_server.exe` backend (`~700–1900 MB` depending on active chats), excluded from the shell totals above. Active UI runs with unthrottled V8 heap & disk bytecode cache plus non-blocking async storage writes for native snappiness; when minimized, WebView2 switches to `SetMemoryUsageTargetLevel(Low)` and trims the host working set.*
 
 ### ⚡ Quick Start (Windows 10/11 x64)
 
 1. Install official **Google Antigravity** (required for its `language_server.exe`).
-2. Download and run [**`Antigravity_Rust_Setup.exe`**](https://github.com/Cheburektt/antigravity-rust/releases/latest) (`2.31 MB`).
+2. Download and run [**`Antigravity_Rust_Setup.exe`**](https://github.com/Cheburektt/antigravity-rust/releases/latest) (`2.32 MB`).
 3. Launch **Antigravity Rust** from the Desktop or Start Menu — your existing login, chats, and settings in `%APPDATA%\Antigravity` are picked up automatically.
 
 ### 🔨 Build From Source
