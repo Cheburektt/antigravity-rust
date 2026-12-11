@@ -9,17 +9,19 @@ mod preload;
 mod storage;
 
 use crate::addons::AddonManager;
-use crate::host_bridge::{start_host_bridge, APP_VERSION};
+use crate::host_bridge::{start_host_bridge, HostBridgeHandle, APP_VERSION};
 use crate::ipc::{handle_ipc_message, reply_ok, IpcContext, UserEvent, WcvCommand, WindowCommand};
 use crate::language_server::{
     discover_language_server, mint_bootstrap_token_with_retry, start_language_server,
+    LanguageServerHandle,
 };
 use crate::mcp_views::ProtocolRegistry;
 use crate::storage::{load_window_state, rust_host_data_dir, save_window_state, StorageManager, WindowState};
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 use tao::dpi::{LogicalSize, PhysicalPosition};
 use tao::event::{Event, WindowEvent};
 use tao::event_loop::{ControlFlow, EventLoopBuilder};
@@ -27,7 +29,59 @@ use tao::window::{Icon, ResizeDirection, WindowBuilder};
 
 const ICON_RGBA_64: &[u8] = include_bytes!("../assets/icon_64.rgba");
 use wry::dpi::{LogicalPosition as WryLogicalPosition, LogicalSize as WryLogicalSize};
+#[cfg(windows)]
+use wry::{MemoryUsageLevel, WebViewBuilderExtWindows, WebViewExtWindows};
 use wry::{PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
+
+/// Lean Chromium flags for WebView2: disables spare idle renderers, BackForwardCache,
+/// background Edge telemetry/components/SmartScreen/Translate/MediaRouter, caps renderer
+/// process proliferation and disk/media caches, and sets a 512MB V8 GC soft ceiling.
+#[cfg(windows)]
+const LEAN_WEBVIEW_ARGS: &str = concat!(
+    "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,LiveCaption,BackForwardCache,SpareRendererForSitePerProcess ",
+    "--renderer-process-limit=2 ",
+    "--disable-background-networking ",
+    "--disable-component-update ",
+    "--disable-domain-reliability ",
+    "--disable-sync ",
+    "--no-first-run ",
+    "--no-default-browser-check ",
+    "--disk-cache-size=33554432 ",
+    "--media-cache-size=16777216 ",
+    "--js-flags=--max-old-space-size=512"
+);
+
+#[cfg(windows)]
+fn trim_host_working_set() {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetProcessWorkingSetSize(
+            hprocess: isize,
+            min_size: usize,
+            max_size: usize,
+        ) -> i32;
+    }
+    unsafe {
+        let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+    }
+}
+
+#[cfg(not(windows))]
+fn trim_host_working_set() {}
+
+#[cfg(windows)]
+fn set_webview_mem_low(wv: &WebView, low: bool) {
+    let level = if low {
+        MemoryUsageLevel::Low
+    } else {
+        MemoryUsageLevel::Normal
+    };
+    let _ = wv.set_memory_usage_level(level);
+}
+
+#[cfg(not(windows))]
+fn set_webview_mem_low(_wv: &WebView, _low: bool) {}
 
 struct CliArgs {
     ls_path: Option<PathBuf>,
@@ -459,6 +513,8 @@ fn main() {
         None
     };
 
+    let boot_t0 = Instant::now();
+
     let ls_bin = match discover_language_server(cli.ls_path.as_deref()) {
         Some(p) => p,
         None => {
@@ -473,27 +529,13 @@ fn main() {
         }
     };
 
-    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    // Compact 2-thread Tokio runtime (instead of num_cpus threads) for localhost HTTP/IPC relays
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
     let rt_handle = rt.handle().clone();
-
-    // Start HostBridge + Language Server + mint single-use UI bootstrap token
-    let (host_bridge, ls_handle, start_url) = match rt.block_on(async {
-        let hb = start_host_bridge().await?;
-        let ls = start_language_server(ls_bin, &hb.url, &hb.token).await?;
-        let token = mint_bootstrap_token_with_retry(ls.port, &ls.csrf_token).await?;
-        let url = format!("{}/#t={token}", ls.base_url());
-        Ok::<_, String>((hb, ls, url))
-    }) {
-        Ok(tuple) => tuple,
-        Err(e) => {
-            rfd::MessageDialog::new()
-                .set_level(rfd::MessageLevel::Error)
-                .set_title("Antigravity Rust — Startup Error")
-                .set_description(&format!("Ошибка запуска language_server:\n\n{e}"))
-                .show();
-            std::process::exit(1);
-        }
-    };
 
     let storage = StorageManager::open_default();
     let protocols = ProtocolRegistry::default();
@@ -501,6 +543,41 @@ fn main() {
 
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
+
+    // Launch HostBridge + Language Server + /auth/mint IN PARALLEL with window & WebView2 creation
+    type BackendInitResult = Result<(HostBridgeHandle, LanguageServerHandle, String, u128), String>;
+    let backend_slot: Arc<Mutex<Option<BackendInitResult>>> = Arc::new(Mutex::new(None));
+    {
+        let slot = Arc::clone(&backend_slot);
+        let boot_proxy = proxy.clone();
+        let ls_bin_bg = ls_bin.clone();
+        rt_handle.spawn(async move {
+            let res: Result<(HostBridgeHandle, LanguageServerHandle, String), String> = async {
+                let hb = start_host_bridge().await?;
+                let ls = start_language_server(ls_bin_bg, &hb.url, &hb.token).await?;
+                let token = mint_bootstrap_token_with_retry(ls.port, &ls.csrf_token).await?;
+                let url = format!("{}/#t={token}", ls.base_url());
+                Ok((hb, ls, url))
+            }
+            .await;
+
+            match res {
+                Ok((hb, ls, url)) => {
+                    let ms = boot_t0.elapsed().as_millis();
+                    if let Ok(mut g) = slot.lock() {
+                        *g = Some(Ok((hb, ls, url, ms)));
+                    }
+                    let _ = boot_proxy.send_event(UserEvent::BackendReady);
+                }
+                Err(e) => {
+                    if let Ok(mut g) = slot.lock() {
+                        *g = Some(Err(e.clone()));
+                    }
+                    let _ = boot_proxy.send_event(UserEvent::BackendError(e));
+                }
+            }
+        });
+    }
 
     let window_icon = Icon::from_rgba(ICON_RGBA_64.to_vec(), 64, 64).ok();
 
@@ -524,6 +601,7 @@ fn main() {
 
     let window = wb.build(&event_loop).expect("create tao window");
     configure_frameless_window_dwm(&window);
+    let window_ms = boot_t0.elapsed().as_millis();
 
     // Load optional external addons from ~/.gemini/antigravity/rust-addons/*/addon.json
     let parent_hwnd = window_hwnd_isize(&window);
@@ -531,30 +609,22 @@ fn main() {
     let addon_init_js = rt.block_on(addons.build_init_script());
     addons.spawn_event_listeners(&rt_handle, proxy.clone());
 
-    // Start background crash auto-restart supervisor for language_server.exe
-    ls_handle.spawn_crash_monitor(
-        &rt_handle,
-        host_bridge.url.clone(),
-        host_bridge.token.clone(),
-        proxy.clone(),
-    );
-
     let host_data_root = cli.data_dir.clone().unwrap_or_else(rust_host_data_dir);
     let webview_data_dir = host_data_root.join("webview2");
     let _ = std::fs::create_dir_all(&webview_data_dir);
     let mut web_context = WebContext::new(Some(webview_data_dir));
-    let wcv_data_dir = host_data_root.join("webview2-wcv");
-    let _ = std::fs::create_dir_all(&wcv_data_dir);
-    let mut wcv_web_context = WebContext::new(Some(wcv_data_dir));
+    // Lazily initialized only if the user actually opens an embedded WCV browser tab
+    let mut wcv_web_context: Option<WebContext> = None;
 
     let pending_deep_link = Arc::new(std::sync::Mutex::new(cli.deep_link.clone()));
+    let ls_log_path = rust_host_data_dir().join("language_server.log");
 
     let ipc_ctx = Arc::new(IpcContext {
         storage,
         protocols: protocols.clone(),
         addons: addons.clone(),
         proxy: proxy.clone(),
-        ls_log_path: ls_handle.log_path.clone(),
+        ls_log_path,
         pending_deep_link: Arc::clone(&pending_deep_link),
     });
 
@@ -628,11 +698,54 @@ fn main() {
             .expect("create plugin proxy HTTP client"),
     );
 
+    // Check if background backend already completed before WebView2 creation
+    let mut ls_guard: Option<LanguageServerHandle> = None;
+    let mut hb_guard: Option<HostBridgeHandle> = None;
+    let mut backend_ms_opt: Option<u128> = None;
+    let initial_start_url: Option<String> = {
+        if let Ok(mut g) = backend_slot.lock() {
+            match g.take() {
+                Some(Ok((hb, ls, url, ms))) => {
+                    ls.spawn_crash_monitor(&rt_handle, hb.url.clone(), hb.token.clone(), proxy.clone());
+                    ls_guard = Some(ls);
+                    hb_guard = Some(hb);
+                    backend_ms_opt = Some(ms);
+                    Some(url)
+                }
+                Some(Err(e)) => {
+                    rfd::MessageDialog::new()
+                        .set_level(rfd::MessageLevel::Error)
+                        .set_title("Antigravity Rust — Startup Error")
+                        .set_description(&format!("Ошибка запуска language_server:\n\n{e}"))
+                        .show();
+                    std::process::exit(1);
+                }
+                None => None,
+            }
+        } else {
+            None
+        }
+    };
+
     let mut builder = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_url(&start_url)
         .with_background_color((18, 18, 22, 255))
         .with_initialization_script(&init_script)
-        .with_devtools(true)
+        .with_devtools(true);
+
+    #[cfg(windows)]
+    {
+        builder = builder.with_additional_browser_args(LEAN_WEBVIEW_ARGS);
+    }
+
+    if let Some(ref url) = initial_start_url {
+        builder = builder.with_url(url);
+    } else {
+        builder = builder.with_html(
+            "<!doctype html><html><body style=\"margin:0;background:#121216\"></body></html>",
+        );
+    }
+
+    builder = builder
         .with_new_window_req_handler(|url| {
             if url.starts_with("https://") || url.starts_with("http://") {
                 let _ = open::that(&url);
@@ -804,15 +917,52 @@ fn main() {
 
     // Loopback-only self-signed TLS is handled natively by ServerCertificateErrorDetected in vendor/wry
     let main_webview = builder.build(&window).expect("create main WebView2");
+    let webview_ms = boot_t0.elapsed().as_millis();
     if cli.devtools {
         main_webview.open_devtools();
+    }
+
+    let mut navigated_to_backend = initial_start_url.is_some();
+    // Re-check backend_slot right after builder.build() in case BackendReady arrived
+    // while webview2_com::wait_with_pump was pumping Win32 messages before event_loop.run().
+    if !navigated_to_backend {
+        if let Ok(mut g) = backend_slot.lock() {
+            match g.take() {
+                Some(Ok((hb, ls, url, backend_ms))) => {
+                    ls.spawn_crash_monitor(&rt_handle, hb.url.clone(), hb.token.clone(), proxy.clone());
+                    ls_guard = Some(ls);
+                    hb_guard = Some(hb);
+                    backend_ms_opt = Some(backend_ms);
+                    navigated_to_backend = true;
+                    let _ = main_webview.load_url(&url);
+                }
+                Some(Err(e)) => {
+                    rfd::MessageDialog::new()
+                        .set_level(rfd::MessageLevel::Error)
+                        .set_title("Antigravity Rust — Startup Error")
+                        .set_description(&format!("Ошибка запуска language_server:\n\n{e}"))
+                        .show();
+                    std::process::exit(1);
+                }
+                None => {}
+            }
+        }
+    }
+    if navigated_to_backend {
+        let nav_ms = boot_t0.elapsed().as_millis();
+        let _ = std::fs::write(
+            host_data_root.join("startup_timings.txt"),
+            format!(
+                "window_ms={window_ms}\nbackend_ms={}\nwebview_ms={webview_ms}\nnavigate_ms={nav_ms}\n",
+                backend_ms_opt.unwrap_or(0)
+            ),
+        );
+        trim_host_working_set();
     }
 
     let mut zoom_factor: f64 = 1.0;
     let mut child_wcvs: HashMap<String, WebView> = HashMap::new();
     let mut next_wcv_id: u64 = 1;
-    let mut ls_guard = Some(ls_handle);
-    let mut hb_guard = Some(host_bridge);
     let persist_window_state = cli.data_dir.is_none();
     let mut last_normal_state = WindowState {
         width: win_state.width.clamp(800, 3840),
@@ -827,6 +977,12 @@ fn main() {
 
         match event {
             Event::WindowEvent { event, .. } => match event {
+                WindowEvent::Focused(focused) => {
+                    set_webview_mem_low(&main_webview, !focused);
+                    if !focused {
+                        trim_host_working_set();
+                    }
+                }
                 WindowEvent::CloseRequested => {
                     if persist_window_state {
                         let is_max = window.is_maximized();
@@ -849,6 +1005,12 @@ fn main() {
                     if let Some(mut hb) = hb_guard.take() {
                         hb.shutdown();
                     }
+                    if let Ok(mut g) = backend_slot.lock() {
+                        if let Some(Ok((mut hb, ls, _, _))) = g.take() {
+                            ls.kill_sync();
+                            hb.shutdown();
+                        }
+                    }
                     *control_flow = ControlFlow::Exit;
                 }
                 WindowEvent::Resized(_) => {
@@ -862,6 +1024,40 @@ fn main() {
                 _ => {}
             },
             Event::UserEvent(user_ev) => match user_ev {
+                UserEvent::BackendReady => {
+                    if !navigated_to_backend {
+                        if let Ok(mut g) = backend_slot.lock() {
+                            if let Some(Ok((hb, ls, url, backend_ms))) = g.take() {
+                                ls.spawn_crash_monitor(
+                                    &rt_handle,
+                                    hb.url.clone(),
+                                    hb.token.clone(),
+                                    proxy.clone(),
+                                );
+                                ls_guard = Some(ls);
+                                hb_guard = Some(hb);
+                                navigated_to_backend = true;
+                                let _ = main_webview.load_url(&url);
+                                let nav_ms = boot_t0.elapsed().as_millis();
+                                let _ = std::fs::write(
+                                    host_data_root.join("startup_timings.txt"),
+                                    format!(
+                                        "window_ms={window_ms}\nbackend_ms={backend_ms}\nwebview_ms={webview_ms}\nnavigate_ms={nav_ms}\n"
+                                    ),
+                                );
+                                trim_host_working_set();
+                            }
+                        }
+                    }
+                }
+                UserEvent::BackendError(e) => {
+                    rfd::MessageDialog::new()
+                        .set_level(rfd::MessageLevel::Error)
+                        .set_title("Antigravity Rust — Startup Error")
+                        .set_description(&format!("Ошибка запуска language_server:\n\n{e}"))
+                        .show();
+                    *control_flow = ControlFlow::Exit;
+                }
                 UserEvent::EvalJs(js) => {
                     let _ = main_webview.evaluate_script(&js);
                 }
@@ -875,7 +1071,11 @@ fn main() {
                     let _ = main_webview.load_url(&url);
                 }
                 UserEvent::WindowCmd(cmd) => match cmd {
-                    WindowCommand::Minimize => window.set_minimized(true),
+                    WindowCommand::Minimize => {
+                        set_webview_mem_low(&main_webview, true);
+                        trim_host_working_set();
+                        window.set_minimized(true);
+                    }
                     WindowCommand::Maximize => {
                         window.set_maximized(true);
                         let _ = main_webview.evaluate_script(
@@ -927,6 +1127,12 @@ fn main() {
                         if let Some(mut hb) = hb_guard.take() {
                             hb.shutdown();
                         }
+                        if let Ok(mut g) = backend_slot.lock() {
+                            if let Some(Ok((mut hb, ls, _, _))) = g.take() {
+                                ls.kill_sync();
+                                hb.shutdown();
+                            }
+                        }
                         *control_flow = ControlFlow::Exit;
                     }
                     WindowCommand::ToggleDevTools => {
@@ -953,6 +1159,7 @@ fn main() {
                         if window.is_minimized() {
                             window.set_minimized(false);
                         }
+                        set_webview_mem_low(&main_webview, false);
                         window.set_focus();
                         let _ = main_webview.focus();
                     }
@@ -1017,15 +1224,25 @@ fn main() {
                                 }),
                             );
                         } else {
+                            let wcv_ctx = wcv_web_context.get_or_insert_with(|| {
+                                let wcv_data_dir = host_data_root.join("webview2-wcv");
+                                let _ = std::fs::create_dir_all(&wcv_data_dir);
+                                WebContext::new(Some(wcv_data_dir))
+                            });
                             let load_proxy = proxy.clone();
                             let load_tab_key = id.clone();
-                            let child_res = WebViewBuilder::new_with_web_context(&mut wcv_web_context)
+                            let mut child_builder = WebViewBuilder::new_with_web_context(wcv_ctx)
                                 .with_url(&initial)
                                 .with_visible(false)
                                 .with_bounds(Rect {
                                     position: WryLogicalPosition::new(0.0, 0.0).into(),
                                     size: WryLogicalSize::new(1.0, 1.0).into(),
-                                })
+                                });
+                            #[cfg(windows)]
+                            {
+                                child_builder = child_builder.with_additional_browser_args(LEAN_WEBVIEW_ARGS);
+                            }
+                            let child_res = child_builder
                                 .with_on_page_load_handler(move |event, loaded_url| {
                                     let emit_ev = |ev_type: &str, is_loading: bool| {
                                         let _ = load_proxy.send_event(UserEvent::EmitEvent {
@@ -1079,6 +1296,7 @@ fn main() {
                     }
                     WcvCommand::Show { id, x, y, width, height } => {
                         if let Some(wv) = child_wcvs.get(&id) {
+                            set_webview_mem_low(wv, false);
                             let _ = wv.set_bounds(Rect {
                                 position: WryLogicalPosition::new(x, y).into(),
                                 size: WryLogicalSize::new(width, height).into(),
@@ -1089,6 +1307,7 @@ fn main() {
                     WcvCommand::Hide { id } => {
                         if let Some(wv) = child_wcvs.get(&id) {
                             let _ = wv.set_visible(false);
+                            set_webview_mem_low(wv, true);
                         }
                     }
                     WcvCommand::SetBounds { id, x, y, width, height } => {

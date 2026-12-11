@@ -17,6 +17,8 @@ pub enum UserEvent {
     WcvCmd(WcvCommand),
     #[allow(dead_code)]
     NavigateMain(String),
+    BackendReady,
+    BackendError(String),
 }
 
 #[derive(Debug, Clone)]

@@ -22,7 +22,7 @@ const LS_STARTUP_TIMEOUT_SECS: u64 = 60;
 const LS_RESTART_EXIT_CODE: i32 = 42;
 const MINT_MAX_WAIT_SECS: u64 = 30;
 const MINT_ATTEMPT_TIMEOUT_SECS: u64 = 5;
-const MINT_RETRY_DELAY_MS: u64 = 150;
+const MINT_RETRY_DELAY_MS: u64 = 25;
 
 pub struct LanguageServerHandle {
     pub port: u16,
@@ -189,8 +189,59 @@ pub fn discover_language_server(override_path: Option<&Path>) -> Option<PathBuf>
     candidates.into_iter().find(|p| p.is_file())
 }
 
-/// Reads `"version"` from the sibling `resources/app.asar` package.json (if official Antigravity is installed)
-/// so minor upstream updates automatically pass the matching `--override_ide_version`.
+/// Scans the ASAR header JSON at exact brace depth 2 (top-level `"files"` object)
+/// for `"package.json"` to avoid allocating a full 300KB+ serde_json DOM tree on startup.
+fn find_asar_package_json_entry(hdr_str: &str) -> Option<(u64, usize)> {
+    let bytes = hdr_str.as_bytes();
+    let needle = b"\"package.json\"";
+    let mut depth: i32 = 0;
+    let mut in_str = false;
+    let mut esc = false;
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_str {
+            if esc {
+                esc = false;
+            } else if b == b'\\' {
+                esc = true;
+            } else if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'{' => depth += 1,
+            b'}' => depth -= 1,
+            b'"' => {
+                if depth == 2 && bytes[i..].starts_with(needle) {
+                    let after_key = hdr_str[i + needle.len()..].trim_start();
+                    if let Some(after_colon) = after_key.strip_prefix(':') {
+                        let tail = after_colon.trim_start();
+                        if tail.starts_with('{') {
+                            if let Some(end) = tail.find('}') {
+                                if let Ok(v) = serde_json::from_str::<serde_json::Value>(&tail[..=end]) {
+                                    if let (Some(off), Some(sz)) = (
+                                        v.get("offset").and_then(|x| x.as_str()).and_then(|s| s.parse::<u64>().ok()),
+                                        v.get("size").and_then(|x| x.as_u64()),
+                                    ) {
+                                        return Some((off, sz as usize));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                in_str = true;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
 fn detect_version_from_sibling_asar(ls_binary: &Path) -> Option<String> {
     let resources_dir = ls_binary.parent()?.parent()?;
     let asar_path = resources_dir.join("app.asar");
@@ -204,10 +255,16 @@ fn detect_version_from_sibling_asar(ls_binary: &Path) -> Option<String> {
     }
     let mut hdr_buf = vec![0u8; json_len];
     f.read_exact(&mut hdr_buf).ok()?;
-    let hdr: serde_json::Value = serde_json::from_slice(&hdr_buf).ok()?;
-    let pkg = hdr.get("files")?.get("package.json")?;
-    let offset = pkg.get("offset")?.as_str()?.parse::<u64>().ok()?;
-    let size = pkg.get("size")?.as_u64()? as usize;
+    let (offset, size) = std::str::from_utf8(&hdr_buf)
+        .ok()
+        .and_then(find_asar_package_json_entry)
+        .or_else(|| {
+            let hdr: serde_json::Value = serde_json::from_slice(&hdr_buf).ok()?;
+            let pkg = hdr.get("files")?.get("package.json")?;
+            let off = pkg.get("offset")?.as_str()?.parse::<u64>().ok()?;
+            let sz = pkg.get("size")?.as_u64()? as usize;
+            Some((off, sz))
+        })?;
     if size == 0 || size > 1024 * 1024 {
         return None;
     }
