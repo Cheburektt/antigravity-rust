@@ -20,7 +20,6 @@ pub enum UserEvent {
     BackendReady,
     BackendError(String),
     StartupPhaseFinished,
-    IdleMemoryTrim(u64),
 }
 
 #[derive(Debug, Clone)]

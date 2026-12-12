@@ -1,6 +1,6 @@
 [package]
 name = "antigravity-rust"
-version = "2.39.0"
+version = "2.40.0"
 edition = "2021"
 description = "Lightweight native Rust + WebView2 host for Antigravity (replaces Electron)"
 

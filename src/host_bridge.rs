@@ -5,7 +5,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 
-pub const APP_VERSION: &str = "2.39.0";
+pub const APP_VERSION: &str = "2.40.0";
 static DETECTED_APP_VERSION: OnceLock<String> = OnceLock::new();
 
 pub fn set_detected_app_version(ver: String) {

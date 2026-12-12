@@ -4,10 +4,10 @@
 
 # Antigravity Rust
 
-**Нативный клиент для Google Antigravity 2.39.0 на Rust + WebView2 (без Electron)**  
-*Lightweight native desktop host for Google Antigravity 2.39.0 built with Rust + WebView2 (Windows)*
+**Нативный клиент для Google Antigravity 2.40.0 на Rust + WebView2 (без Electron)**  
+*Lightweight native desktop host for Google Antigravity 2.40.0 built with Rust + WebView2 (Windows)*
 
-[![Version](https://img.shields.io/badge/Antigravity-v2.39.0-3b82f6?style=for-the-badge)](https://github.com/Cheburektt/antigravity-rust/releases)
+[![Version](https://img.shields.io/badge/Antigravity-v2.40.0-3b82f6?style=for-the-badge)](https://github.com/Cheburektt/antigravity-rust/releases)
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows)](https://github.com/Cheburektt/antigravity-rust/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=for-the-badge)](LICENSE)
@@ -33,19 +33,19 @@
 
 ### 📊 Сравнение с оригинальным Electron (честный замер 1-в-1 на Windows, без аддонов)
 
-*Оба клиента `v2.39.0` замерены в одинаковых условиях (Windows 11 x64, без аддонов, 12 секунд после холодного старта в чистом профиле):*
+*Оба клиента замерены в одинаковых условиях (Windows 11 x64, без аддонов, 12 секунд после холодного старта в чистом профиле):*
 
 | Метрика | Официальный Electron (`Antigravity.exe`) | Antigravity Rust (`antigravity-rust.exe`) | Разница |
 | :--- | :---: | :---: | :---: |
-| **Размер бинарника хоста** | `235.3 МБ` | **`4.83 МБ`** | **в 49× меньше** |
+| **Размер бинарника хоста** | `235.3 МБ` | **`4.80 МБ`** | **в 49× меньше** |
 | **Размер установщика** | `~150+ МБ` | **`2.33 МБ`** (Lite SFX) | **в 64× меньше** |
 | **Появление окна / повторное из трея** | `649 мс` / перезапуск | **`40–45 мс`** / **`~0.1–0.2 с`** из трея | **в 15× быстрее** |
 | **Готовность окна + WebView/Renderer + LS** | `~1140 мс` | **`531–553 мс`** (параллельный старт + `AboveNormal` буст) | **в 2.1× быстрее** |
-| **RAM главного процесса хоста** | `106.9 МБ` Private / `151.1 МБ` WorkingSet | **`~10 МБ`** Private / **`5–15 МБ`** WorkingSet (в EcoQoS) | **в 10–30× меньше** |
-| **Суммарная RAM оболочки (без `language_server`, со всеми плагинами)** | `973.8 МБ` WorkingSet (`8` процессов) | **`832.6 МБ`** WorkingSet (`~555 МБ` до плагинов, `Low` в трее/фоне) | **`-141 МБ` в работе, ниже в фоне/трее** |
-| **CPU хоста в простое** | периодические пробуждения Node/Electron | **`~0.0%`** (Win32 + Tokio + Windows 11 EcoQoS) | без поллинга |
+| **RAM главного процесса хоста** | `106.9 МБ` Private / `151.1 МБ` WorkingSet | **`~10 МБ`** Private / **`5–15 МБ`** WorkingSet | **в 10–30× меньше** |
+| **Суммарная RAM оболочки (без `language_server`, со всеми плагинами)** | `973.8 МБ` WorkingSet (`8` процессов) | **`832.6 МБ`** WorkingSet (`~555 МБ` до плагинов, `Low` в трее/свёрнутом виде) | **`-141 МБ` в работе, ниже в трее** |
+| **CPU хоста в простое** | периодические пробуждения Node/Electron | **`~0.0%`** (событийный Win32 + Tokio, `EcoQoS` в трее) | без поллинга |
 
-> *Примечание: официальный бэкенд `language_server.exe` от Google одинаковый в обеих версиях (`~700–1900 МБ` в зависимости от открытых чатов и индексации) и в таблицу оболочки отдельно не входит. Во время загрузки оба процесса получают приоритет `AboveNormal`, а после загрузки автоматически возвращаются в `Normal`, хост переходит в Windows 11 EcoQoS (`~5 МБ` WorkingSet), а WebView2 уходит в `MemoryUsageLevel::Low` при сворачивании, скрытии в трей или простое в фоне >45 секунд (короткий Alt-Tab кэш не сбрасывает).*
+> *Примечание: официальный бэкенд `language_server.exe` от Google одинаковый в обеих версиях (`~700–1900 МБ` в зависимости от открытых чатов и индексации) и в таблицу оболочки отдельно не входит. Во время загрузки оба процесса получают приоритет `AboveNormal`, в открытом активном окне хост и WebView2 работают без троттлинга (`Normal`, без EcoQoS) для максимальной плавности, а при сворачивании или скрытии в трей автоматически включаются Windows 11 `EcoQoS` и `MemoryUsageLevel::Low`.*
 
 ---
 
@@ -75,7 +75,7 @@
 
 | Компонент | Реализация |
 | :--- | :--- |
-| **Двухфазный старт и баланс RAM/отзывчивости** | Во время загрузки хост и `language_server` получают `AboveNormal` без EcoQoS (`40 мс` окно, `~530–550 мс` параллельный старт без двойной навигации); после загрузки — `Normal` + Windows 11 EcoQoS на хост (`~5 МБ` WorkingSet), неблокирующий `StorageManager`, умный 45-секундный `Low`-таймер WebView2 в фоне, отключение `SpareRendererForSitePerProcess` / `BackForwardCache` и ленивый `wcv_web_context`. |
+| **Двухфазный старт и плавность без лагов** | Во время загрузки хост и `language_server` получают `AboveNormal` (`40 мс` окно, `~530–550 мс` параллельный старт без двойной навигации); в открытом окне — полная отзывчивость (`Normal`, без EcoQoS и без сброса кэша при переключении окон), неблокирующий `StorageManager`, отключение `SpareRendererForSitePerProcess` / `BackForwardCache` и ленивый `wcv_web_context`. |
 | **Нативный системный трей (Win32)** | Кнопка `×` прячет окно в трей (`Shell_NotifyIconW`, WebView2 сразу в `Low` + EcoQoS) без убийства `language_server`; ЛКМ по иконке в трее или повторный клик по ярлыку (`Local\AntigravityRustWakeEvent`) мгновенно (`~0.1–0.2 с`) открывает готовые чаты; ПКМ → «Открыть Antigravity» / «Выход». |
 | **Безрамочное окно** | Кастомный заголовок как в оригинале (`customWindowControls`), скругление DWM (`DWMWCP_ROUND`), перетаскивание, двойной клик для maximize, ресайз по всем 8 краям, встроенная иконка окна и `.exe`. |
 | **Single-Instance Lock** | Именованный Win32-мьютекс `Local\AntigravityRustSingleInstance`: повторный запуск фокусирует открытое окно вместо конфликта профиля WebView2 (отключается при `--data-dir`). |
@@ -141,7 +141,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 
 ## 🇬🇧 English
 
-**Antigravity Rust** is a lightweight native Windows desktop host for **Google Antigravity v2.39.0**, written in **Rust + WebView2 (`tao` + `wry`)** to replace the heavy Electron shell (`Antigravity.exe`) while keeping the official `language_server.exe` backend completely untouched.
+**Antigravity Rust** is a lightweight native Windows desktop host for **Google Antigravity v2.40.0**, written in **Rust + WebView2 (`tao` + `wry`)** to replace the heavy Electron shell (`Antigravity.exe`) while keeping the official `language_server.exe` backend completely untouched.
 
 > **Disclaimer:** This repository and its releases do **not** include any proprietary Google binaries (`language_server.exe`). You must have official Google Antigravity installed; Antigravity Rust automatically detects and launches its `language_server.exe`.
 
@@ -149,7 +149,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 
 | Metric | Official Electron (`Antigravity.exe`) | Antigravity Rust (`antigravity-rust.exe`) |
 | :--- | :---: | :---: |
-| **Host Binary Size** | `235.3 MB` | **`4.83 MB`** (`2.33 MB` Lite Installer) |
+| **Host Binary Size** | `235.3 MB` | **`4.80 MB`** (`2.33 MB` Lite Installer) |
 | **Window First Paint / Tray Reopen** | `649 ms` / cold restart | **`40–45 ms`** / **`~0.1–0.2 s`** from tray |
 | **Window + WebView + LS Ready** | `~1140 ms` | **`531–553 ms`** (parallel boot + `AboveNormal` boost) |
 | **Main Host Process RAM** | `106.9 MB` Private (`151.1 MB` WorkingSet) | **`~10 MB`** Private (**`5–15 MB`** WorkingSet in EcoQoS) |

@@ -248,6 +248,13 @@ pub const PRELOAD_JS: &str = r#"
     onWebviewFaviconUpdated: (cb) => subscribe('webview:favicon-updated', cb),
     onWebviewPromptEvent: (cb) => subscribe('webview:prompt-event', cb),
     respondWebviewPrompt: (r) => invoke('webview:prompt-response', r),
+    onWebviewSecurityStateChanged: (cb) => subscribe('webview:security-state-changed', cb),
+    actuatorProxy: {
+      unary: () => Promise.resolve(null),
+      startStream: () => {},
+      cancelStream: () => {},
+      onStreamEvent: (cb) => subscribe('actuator:stream-event', cb),
+    },
   };
 
   const computerPreviewAPI = {
@@ -261,6 +268,11 @@ pub const PRELOAD_JS: &str = r#"
     onActiveAgents: (cb) => subscribe('computer-preview:active-agents', cb),
     getActiveAgentScopes: () => Promise.resolve([]),
     onActiveAgentScopes: (cb) => subscribe('computer-preview:active-agent-scopes', cb),
+    getFinalScreenshots: () => Promise.resolve([]),
+    onFinalScreenshots: (cb) => subscribe('computer-preview:final-screenshots', cb),
+    dismissFinalScreenshots: () => Promise.resolve(),
+    clearConversationFinalScreenshots: () => Promise.resolve(),
+    openFinishedApp: () => Promise.resolve(),
     stopAgent: () => Promise.resolve(),
     stopAll: () => Promise.resolve(),
     onStoppedAll: (cb) => subscribe('computer-preview:stopped-all', cb),

@@ -42,7 +42,6 @@ use wry::{PageLoadEvent, Rect, WebContext, WebView, WebViewBuilder};
 #[cfg(windows)]
 const BALANCED_WEBVIEW_ARGS: &str = concat!(
     "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection,Translate,OptimizationHints,MediaRouter,DialMediaRouteProvider,LiveCaption,BackForwardCache,SpareRendererForSitePerProcess ",
-    "--renderer-process-limit=2 ",
     "--disable-background-networking ",
     "--disable-component-update ",
     "--disable-domain-reliability ",
@@ -764,7 +763,9 @@ fn main() {
         pending_deep_link: Arc::clone(&pending_deep_link),
     });
 
-    // Watch for forwarded `antigravity://` deep links from second instances (e.g. Google OAuth)
+    // On Windows, `Local\AntigravityRustWakeEvent` delivers forwarded `antigravity://` deep links
+    // instantaneously at 0% CPU; only fall back to file polling on non-Windows.
+    #[cfg(not(windows))]
     {
         let dl_proxy = proxy.clone();
         let dl_store = Arc::clone(&pending_deep_link);
@@ -1126,8 +1127,7 @@ fn main() {
     let mut child_wcvs: HashMap<String, WebView> = HashMap::new();
     let mut next_wcv_id: u64 = 1;
     let mut startup_phase_done = false;
-    let mut is_window_focused = true;
-    let mut focus_gen: u64 = 0;
+    let mut hidden_in_tray = false;
     let persist_window_state = cli.data_dir.is_none();
     let mut tray_guard: Option<TrayGuard> = if persist_window_state {
         spawn_wake_event_listener(proxy.clone(), Arc::clone(&pending_deep_link));
@@ -1148,21 +1148,10 @@ fn main() {
 
         match event {
             Event::WindowEvent { event, .. } => match event {
-                WindowEvent::Focused(focused) => {
-                    is_window_focused = focused;
-                    focus_gen = focus_gen.wrapping_add(1);
-                    if focused {
-                        set_webview_mem_low(&main_webview, false);
-                    } else if startup_phase_done {
-                        // Delayed idle memory trim (45s): quick Alt-Tab stays instant with zero JIT eviction,
-                        // while leaving the app in background >45s drops WebView2 into Low memory mode.
-                        let gen = focus_gen;
-                        let idle_proxy = proxy.clone();
-                        rt_handle.spawn(async move {
-                            tokio::time::sleep(Duration::from_secs(45)).await;
-                            let _ = idle_proxy.send_event(UserEvent::IdleMemoryTrim(gen));
-                        });
-                    }
+                WindowEvent::Focused(true) => {
+                    // Always run at full responsiveness while visible/focused (no EcoQoS throttling!)
+                    set_current_process_eco_qos(false);
+                    set_webview_mem_low(&main_webview, false);
                 }
                 WindowEvent::CloseRequested => {
                     if persist_window_state {
@@ -1181,8 +1170,7 @@ fn main() {
                     storage_shutdown.flush_sync();
                     if tray_guard.is_some() {
                         // Hide to system tray: keeps language_server warm for instant (<0.2s) reopen
-                        is_window_focused = false;
-                        focus_gen = focus_gen.wrapping_add(1);
+                        hidden_in_tray = true;
                         window.set_visible(false);
                         set_webview_mem_low(&main_webview, true);
                         for wv in child_wcvs.values() {
@@ -1260,29 +1248,18 @@ fn main() {
                 UserEvent::StartupPhaseFinished => {
                     if !startup_phase_done {
                         startup_phase_done = true;
-                        // Phase 2 (Low-Consumption Steady State): drop startup CPU boost, put Rust host in EcoQoS
+                        // Phase 2: drop startup AboveNormal boost back to Normal.
+                        // Only engage EcoQoS + Low WebView2 memory when hidden in tray or minimized
+                        // so an open visible window never stutters or throttles Win32/IPC.
                         set_current_process_priority(false);
-                        set_current_process_eco_qos(true);
                         if let Some(ref ls) = ls_guard {
                             ls.set_process_priority(false);
                         }
-                        trim_host_working_set();
-                        if window.is_minimized() {
+                        if hidden_in_tray || window.is_minimized() {
+                            set_current_process_eco_qos(true);
                             set_webview_mem_low(&main_webview, true);
-                        } else if !is_window_focused {
-                            let gen = focus_gen;
-                            let idle_proxy = proxy.clone();
-                            rt_handle.spawn(async move {
-                                tokio::time::sleep(Duration::from_secs(45)).await;
-                                let _ = idle_proxy.send_event(UserEvent::IdleMemoryTrim(gen));
-                            });
+                            trim_host_working_set();
                         }
-                    }
-                }
-                UserEvent::IdleMemoryTrim(gen) => {
-                    if startup_phase_done && !is_window_focused && gen == focus_gen {
-                        set_webview_mem_low(&main_webview, true);
-                        trim_host_working_set();
                     }
                 }
                 UserEvent::EvalJs(js) => {
@@ -1299,8 +1276,7 @@ fn main() {
                 }
                 UserEvent::WindowCmd(cmd) => match cmd {
                     WindowCommand::Minimize => {
-                        is_window_focused = false;
-                        focus_gen = focus_gen.wrapping_add(1);
+                        set_current_process_eco_qos(true);
                         set_webview_mem_low(&main_webview, true);
                         trim_host_working_set();
                         window.set_minimized(true);
@@ -1351,8 +1327,7 @@ fn main() {
                         storage_shutdown.flush_sync();
                         if tray_guard.is_some() {
                             // Hide to system tray: keeps language_server warm for instant (<0.2s) reopen
-                            is_window_focused = false;
-                            focus_gen = focus_gen.wrapping_add(1);
+                            hidden_in_tray = true;
                             window.set_visible(false);
                             set_webview_mem_low(&main_webview, true);
                             for wv in child_wcvs.values() {
@@ -1435,12 +1410,12 @@ fn main() {
                         );
                     }
                     WindowCommand::FocusHub => {
+                        hidden_in_tray = false;
+                        set_current_process_eco_qos(false);
                         window.set_visible(true);
                         if window.is_minimized() {
                             window.set_minimized(false);
                         }
-                        is_window_focused = true;
-                        focus_gen = focus_gen.wrapping_add(1);
                         set_webview_mem_low(&main_webview, false);
                         window.set_focus();
                         let _ = main_webview.focus();
