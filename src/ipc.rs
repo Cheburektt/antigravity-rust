@@ -38,6 +38,20 @@ pub enum WindowCommand {
     QueryMaximized(u64),
     StartDrag,
     StartResize(String),
+    MiniPlayerOpen {
+        x: i32,
+        y: i32,
+        width: u32,
+        height: u32,
+        state: Value,
+    },
+    MiniPlayerClose,
+    MiniPlayerState(Value),
+    MiniPlayerStartDrag,
+    MiniPlayerStartResize(String),
+    MiniPlayerControl(String),
+    MiniPlayerClosedByUser,
+    MiniPlayerReady,
     PickFolder { req_id: u64, title: String, multi: bool },
 }
 
@@ -296,6 +310,37 @@ async fn dispatch_invoke(req_id: u64, channel: String, args: Vec<Value>, ctx: Ar
                 .proxy
                 .send_event(UserEvent::WindowCmd(WindowCommand::ZoomReset));
             reply_ok(&ctx.proxy, req_id, Value::Null);
+        }
+        "window:mini-player-open" => {
+            let p = args.first().cloned().unwrap_or(Value::Null);
+            let x = p.get("x").and_then(|v| v.as_i64()).unwrap_or(120) as i32;
+            let y = p.get("y").and_then(|v| v.as_i64()).unwrap_or(120) as i32;
+            let width = p.get("width").and_then(|v| v.as_u64()).unwrap_or(216) as u32;
+            let height = p.get("height").and_then(|v| v.as_u64()).unwrap_or(216) as u32;
+            let state = p.get("state").cloned().unwrap_or(Value::Null);
+            let _ = ctx
+                .proxy
+                .send_event(UserEvent::WindowCmd(WindowCommand::MiniPlayerOpen {
+                    x,
+                    y,
+                    width,
+                    height,
+                    state,
+                }));
+            reply_ok(&ctx.proxy, req_id, json!({ "ok": true, "native": true }));
+        }
+        "window:mini-player-close" => {
+            let _ = ctx
+                .proxy
+                .send_event(UserEvent::WindowCmd(WindowCommand::MiniPlayerClose));
+            reply_ok(&ctx.proxy, req_id, json!({ "ok": true }));
+        }
+        "window:mini-player-state" => {
+            let st = args.first().cloned().unwrap_or(Value::Null);
+            let _ = ctx
+                .proxy
+                .send_event(UserEvent::WindowCmd(WindowCommand::MiniPlayerState(st)));
+            reply_ok(&ctx.proxy, req_id, json!({ "ok": true }));
         }
         "window:set-title-bar-overlay"
         | "window:show-context-menu"

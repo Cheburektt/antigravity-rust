@@ -38,7 +38,7 @@
 | Метрика | Официальный Electron (`Antigravity.exe`) | Antigravity Rust (`antigravity-rust.exe`) | Разница |
 | :--- | :---: | :---: | :---: |
 | **Размер бинарника хоста** | `235.3 МБ` | **`4.80 МБ`** | **в 49× меньше** |
-| **Размер установщика** | `~150+ МБ` | **`2.33 МБ`** (Lite SFX) | **в 64× меньше** |
+| **Размер установщика** | `~150+ МБ` | **`2.34 МБ`** (Lite SFX) | **в 64× меньше** |
 | **Появление окна / повторное из трея** | `649 мс` / перезапуск | **`40–45 мс`** / **`~0.1–0.2 с`** из трея | **в 15× быстрее** |
 | **Готовность окна + WebView/Renderer + LS** | `~1140 мс` | **`531–553 мс`** (параллельный старт + `AboveNormal` буст) | **в 2.1× быстрее** |
 | **RAM главного процесса хоста** | `106.9 МБ` Private / `151.1 МБ` WorkingSet | **`~10 МБ`** Private / **`5–15 МБ`** WorkingSet | **в 10–30× меньше** |
@@ -54,7 +54,7 @@
 | Шаг | Действие | Пояснение |
 | :---: | :--- | :--- |
 | **1** | Установи официальный **Google Antigravity** (если ещё не установлен) | Нужен только его официальный `language_server.exe`. Все чаты и логин хранятся в общем `%APPDATA%\Antigravity`. |
-| **2** | Скачай и запусти [**`Antigravity_Rust_Setup.exe`**](https://github.com/Cheburektt/antigravity-rust/releases/latest) (`2.33 МБ`) | Поставит `antigravity-rust.exe` в `%LOCALAPPDATA%\Programs\AntigravityRust`, создаст ярлыки на Рабочем столе и в «Пуске», а также `Uninstall.exe` для чистого удаления. |
+| **2** | Скачай и запусти [**`Antigravity_Rust_Setup.exe`**](https://github.com/Cheburektt/antigravity-rust/releases/latest) (`2.34 МБ`) | Поставит `antigravity-rust.exe` в `%LOCALAPPDATA%\Programs\AntigravityRust`, создаст ярлыки на Рабочем столе и в «Пуске», а также `Uninstall.exe` для чистого удаления. |
 
 *Если Windows SmartScreen покажет предупреждение о неподписанном файле — нажми **«Подробнее» → «Выполнить в любом случае»**, либо собери проект сам из исходников ниже.*
 
@@ -84,6 +84,7 @@
 | **Безопасный TLS** | Самоподписанные сертификаты принимаются **строго** для loopback (`127.0.0.1`, `localhost`, `[::1]`) через `ICoreWebView2_14::add_ServerCertificateErrorDetected`; для всех внешних сайтов работает полная проверка TLS. |
 | **Файловый проводник, микрофон и диалоги** | `shell:reveal-in-file-picker` (`explorer /select`), `app:relaunch`, `desktopMic` (`ms-settings:privacy-microphone`), нативные диалоги (`rfd` с привязкой к HWND), тёмное контекстное меню. |
 | **Нативные уведомления** | Windows Toast Notifications через WinRT (`ToastNotificationManager`) + открытие настроек уведомлений Windows (`ms-settings:notifications`). |
+| **Системный мини-плеер (Always-on-Top)** | Отдельное нативное безрамочное окно `Qusa Mini Player` поверх всех окон Windows (`webview2-mini` с изолированным `WebContext`, скругление DWM, скрыто из панели задач, перетаскивание, ресайз по 8 краям, размытие при наведении, кнопки управления через `__wry_ipc`). |
 | **Модульная система аддонов** | Полностью независимый загрузчик съёмных аддонов из `%USERPROFILE%\.gemini\antigravity\rust-addons\*\addon.json` (Bearer-авторизация, SSE `/events`, прокси `agy-theme://` с `Range 206`, передача `--parent-hwnd`). Сам хост на 100% чистый. |
 
 ---
@@ -110,6 +111,7 @@
 | `src/ipc.rs`, `src/preload.rs` | Мост `window.*` API (`nativeStorage`, `dialog`, `shell`, `electronNative`, `wcvBrowser`, `mcpAppViews`, WinRT Toast) |
 | `src/storage.rs` | Неблокирующий `StorageManager` с фоновым коалесирующим сбросом `%APPDATA%\Antigravity\app_storage.json` и `window_state.json` |
 | `src/tray.rs` | Нативный системный трей Win32 (`Shell_NotifyIconW`, меню «Открыть Antigravity» / «Выход», автовосстановление при перезапуске Explorer) |
+| `src/mini_player.rs` | Нативное always-on-top окно мини-плеера поверх всех окон Windows (изолированный `WebContext`, `__wry_ipc`, ресайз/перетаскивание) |
 | `src/addons.rs` | Универсальный загрузчик внешних сайдкар-аддонов (`addon.json`, HTTP/SSE-прокси, `agy-theme://`) |
 | `src/mcp_views.rs` | Реестр дочерних `wcv` WebView2 и протоколов `agy-mcp-app://`, `plugin://`, `agy-favicon://` |
 | `vendor/wry/` | Локальный патч `wry` (`window.__wry_ipc` вместо конфликтующего `window.ipc` + loopback-only TLS hook) |
@@ -149,7 +151,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 
 | Metric | Official Electron (`Antigravity.exe`) | Antigravity Rust (`antigravity-rust.exe`) |
 | :--- | :---: | :---: |
-| **Host Binary Size** | `235.3 MB` | **`4.80 MB`** (`2.33 MB` Lite Installer) |
+| **Host Binary Size** | `235.3 MB` | **`4.85 MB`** (`2.34 MB` Lite Installer) |
 | **Window First Paint / Tray Reopen** | `649 ms` / cold restart | **`40–45 ms`** / **`~0.1–0.2 s`** from tray |
 | **Window + WebView + LS Ready** | `~1140 ms` | **`531–553 ms`** (parallel boot + `AboveNormal` boost) |
 | **Main Host Process RAM** | `106.9 MB` Private (`151.1 MB` WorkingSet) | **`~10 MB`** Private (**`5–15 MB`** WorkingSet in EcoQoS) |
@@ -161,7 +163,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 ### ⚡ Quick Start (Windows 10/11 x64)
 
 1. Install official **Google Antigravity** (required for its `language_server.exe`).
-2. Download and run [**`Antigravity_Rust_Setup.exe`**](https://github.com/Cheburektt/antigravity-rust/releases/latest) (`2.33 MB`).
+2. Download and run [**`Antigravity_Rust_Setup.exe`**](https://github.com/Cheburektt/antigravity-rust/releases/latest) (`2.34 MB`).
 3. Launch **Antigravity Rust** from the Desktop or Start Menu — your existing login, chats, and settings in `%APPDATA%\Antigravity` are picked up automatically.
 
 ### 🔨 Build From Source

@@ -5,6 +5,7 @@ mod host_bridge;
 mod ipc;
 mod language_server;
 mod mcp_views;
+mod mini_player;
 mod preload;
 mod storage;
 mod tray;
@@ -748,8 +749,9 @@ fn main() {
     let webview_data_dir = host_data_root.join("webview2");
     let _ = std::fs::create_dir_all(&webview_data_dir);
     let mut web_context = WebContext::new(Some(webview_data_dir));
-    // Lazily initialized only if the user actually opens an embedded WCV browser tab
+    // Lazily initialized only if the user actually opens an embedded WCV browser tab or Mini-Player
     let mut wcv_web_context: Option<WebContext> = None;
+    let mut mini_web_context: Option<WebContext> = None;
 
     let pending_deep_link = Arc::new(std::sync::Mutex::new(cli.deep_link.clone()));
     let ls_log_path = rust_host_data_dir().join("language_server.log");
@@ -1143,11 +1145,30 @@ fn main() {
         maximized: win_state.maximized,
     };
 
-    event_loop.run(move |event, _, control_flow| {
+    let mut mini_player: Option<(tao::window::Window, WebView)> = None;
+    let mut mini_pending_state: Option<serde_json::Value> = None;
+
+    event_loop.run(move |event, target, control_flow| {
         *control_flow = ControlFlow::Wait;
 
         match event {
-            Event::WindowEvent { event, .. } => match event {
+            Event::WindowEvent { window_id, event, .. } => {
+                let is_mini_win = mini_player
+                    .as_ref()
+                    .map(|(w, _)| w.id() == window_id)
+                    .unwrap_or(false);
+                if is_mini_win {
+                    if matches!(event, WindowEvent::CloseRequested) {
+                        if let Some((ref mw, _)) = mini_player {
+                            mw.set_visible(false);
+                        }
+                        let _ = main_webview.evaluate_script(
+                            "window.__agyRustEmitEvent && window.__agyRustEmitEvent('window:mini-player-closed', true);",
+                        );
+                    }
+                    return;
+                }
+                match event {
                 WindowEvent::Focused(true) => {
                     // Always run at full responsiveness while visible/focused (no EcoQoS throttling!)
                     set_current_process_eco_qos(false);
@@ -1209,7 +1230,8 @@ fn main() {
                     let _ = main_webview.evaluate_script(&js);
                 }
                 _ => {}
-            },
+            }
+            }
             Event::UserEvent(user_ev) => match user_ev {
                 UserEvent::BackendReady => {
                     if !navigated_to_backend {
@@ -1373,6 +1395,7 @@ fn main() {
                         }
                         storage_shutdown.flush_sync();
                         tray_guard = None;
+                        mini_player = None;
                         child_wcvs.clear();
                         addons.kill_all();
                         if let Some(ls) = ls_guard.take() {
@@ -1422,6 +1445,101 @@ fn main() {
                     }
                     WindowCommand::SetTitle(title) => {
                         window.set_title(&title);
+                    }
+                    WindowCommand::MiniPlayerOpen { x, y, width, height, state } => {
+                        mini_pending_state = Some(state.clone());
+                        if let Some((ref mw, ref mwv)) = mini_player {
+                            mw.set_outer_position(PhysicalPosition::new(x.max(0), y.max(0)));
+                            mw.set_inner_size(LogicalSize::new(width.clamp(150, 620) as f64, height.clamp(150, 460) as f64));
+                            mw.set_always_on_top(true);
+                            mw.set_visible(true);
+                            if let Ok(js_val) = serde_json::to_string(&state) {
+                                let _ = mwv.evaluate_script(&format!(
+                                    "window.__applyMiniState && window.__applyMiniState({js_val});"
+                                ));
+                            }
+                        } else {
+                            // Dedicated WebView2 data directory so EnvironmentOptions never conflict
+                            // with main_webview's custom_protocols (fixes ERROR_INVALID_STATE 0x8007139F!).
+                            let mini_ctx = mini_web_context.get_or_insert_with(|| {
+                                let mini_data_dir = host_data_root.join("webview2-mini");
+                                let _ = std::fs::create_dir_all(&mini_data_dir);
+                                WebContext::new(Some(mini_data_dir))
+                            });
+                            if let Some((mw, mwv)) = mini_player::create_mini_player_window(
+                                target,
+                                mini_ctx,
+                                proxy.clone(),
+                                x,
+                                y,
+                                width,
+                                height,
+                                BALANCED_WEBVIEW_ARGS,
+                            ) {
+                                mini_player = Some((mw, mwv));
+                                let st_clone = mini_pending_state.clone();
+                                let p_delay = proxy.clone();
+                                rt_handle.spawn(async move {
+                                    for ms in [180u64, 520] {
+                                        tokio::time::sleep(Duration::from_millis(ms)).await;
+                                        if let Some(ref s) = st_clone {
+                                            let _ = p_delay.send_event(UserEvent::WindowCmd(
+                                                WindowCommand::MiniPlayerState(s.clone()),
+                                            ));
+                                        }
+                                    }
+                                });
+                            }
+                        }
+                    }
+                    WindowCommand::MiniPlayerReady => {
+                        if let (Some((_, ref mwv)), Some(ref st)) = (&mini_player, &mini_pending_state) {
+                            if let Ok(js_val) = serde_json::to_string(st) {
+                                let _ = mwv.evaluate_script(&format!(
+                                    "window.__applyMiniState && window.__applyMiniState({js_val});"
+                                ));
+                            }
+                        }
+                    }
+                    WindowCommand::MiniPlayerClose => {
+                        if let Some((ref mw, _)) = mini_player {
+                            mw.set_visible(false);
+                        }
+                    }
+                    WindowCommand::MiniPlayerClosedByUser => {
+                        if let Some((ref mw, _)) = mini_player {
+                            mw.set_visible(false);
+                        }
+                        let _ = main_webview.evaluate_script(
+                            "window.__agyRustEmitEvent && window.__agyRustEmitEvent('window:mini-player-closed', true);",
+                        );
+                    }
+                    WindowCommand::MiniPlayerState(st) => {
+                        mini_pending_state = Some(st.clone());
+                        if let Some((_, ref mwv)) = mini_player {
+                            if let Ok(js_val) = serde_json::to_string(&st) {
+                                let _ = mwv.evaluate_script(&format!(
+                                    "window.__applyMiniState && window.__applyMiniState({js_val});"
+                                ));
+                            }
+                        }
+                    }
+                    WindowCommand::MiniPlayerStartDrag => {
+                        if let Some((ref mw, _)) = mini_player {
+                            let _ = mw.drag_window();
+                        }
+                    }
+                    WindowCommand::MiniPlayerStartResize(dir_s) => {
+                        if let (Some((ref mw, _)), Some(dir)) = (&mini_player, parse_resize_direction(&dir_s)) {
+                            let _ = mw.drag_resize_window(dir);
+                        }
+                    }
+                    WindowCommand::MiniPlayerControl(act) => {
+                        if let Ok(s) = serde_json::to_string(&act) {
+                            let _ = main_webview.evaluate_script(&format!(
+                                "window.__agyRustEmitEvent && window.__agyRustEmitEvent('window:mini-player-control', {s});"
+                            ));
+                        }
                     }
                     WindowCommand::QueryMaximized(req_id) => {
                         reply_ok(&proxy, req_id, serde_json::Value::Bool(window.is_maximized()));
