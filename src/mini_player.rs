@@ -8,7 +8,7 @@ pub const MINI_PLAYER_HTML: &str = r##"<!doctype html>
 <html lang="ru">
 <head>
 <meta charset="utf-8" />
-<title>Qusa Mini Player</title>
+<title>Orbit Mini Player</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   html, body {
@@ -416,7 +416,7 @@ pub fn create_mini_player_window(
     let w = width.clamp(150, 620) as f64;
     let h = height.clamp(150, 460) as f64;
     let mut wb = WindowBuilder::new()
-        .with_title("Qusa Mini Player")
+        .with_title("Orbit Mini Player")
         .with_decorations(false)
         .with_always_on_top(true)
         .with_resizable(true)

@@ -84,7 +84,7 @@
 | **Безопасный TLS** | Самоподписанные сертификаты принимаются **строго** для loopback (`127.0.0.1`, `localhost`, `[::1]`) через `ICoreWebView2_14::add_ServerCertificateErrorDetected`; для всех внешних сайтов работает полная проверка TLS. |
 | **Файловый проводник, микрофон и диалоги** | `shell:reveal-in-file-picker` (`explorer /select`), `app:relaunch`, `desktopMic` (`ms-settings:privacy-microphone`), нативные диалоги (`rfd` с привязкой к HWND), тёмное контекстное меню. |
 | **Нативные уведомления** | Windows Toast Notifications через WinRT (`ToastNotificationManager`) + открытие настроек уведомлений Windows (`ms-settings:notifications`). |
-| **Системный мини-плеер (Always-on-Top)** | Отдельное нативное безрамочное окно `Qusa Mini Player` поверх всех окон Windows (`webview2-mini` с изолированным `WebContext`, скругление DWM, скрыто из панели задач, перетаскивание, ресайз по 8 краям, размытие при наведении, кнопки управления через `__wry_ipc`). |
+| **Системный мини-плеер (Always-on-Top)** | Отдельное нативное безрамочное окно `Orbit Mini Player` поверх всех окон Windows (`webview2-mini` с изолированным `WebContext`, скругление DWM, скрыто из панели задач, перетаскивание, ресайз по 8 краям, размытие при наведении, кнопки управления через `__wry_ipc`). |
 | **Модульная система аддонов** | Полностью независимый загрузчик съёмных аддонов из `%USERPROFILE%\.gemini\antigravity\rust-addons\*\addon.json` (Bearer-авторизация, SSE `/events`, прокси `agy-theme://` с `Range 206`, передача `--parent-hwnd`). Сам хост на 100% чистый. |
 
 ---
