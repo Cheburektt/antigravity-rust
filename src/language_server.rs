@@ -26,6 +26,7 @@ const MINT_RETRY_DELAY_MS: u64 = 25;
 
 pub struct LanguageServerHandle {
     pub port: u16,
+    pub use_https: bool,
     pub csrf_token: String,
     pub binary_path: PathBuf,
     pub log_path: PathBuf,
@@ -35,7 +36,8 @@ pub struct LanguageServerHandle {
 
 impl LanguageServerHandle {
     pub fn base_url(&self) -> String {
-        format!("https://127.0.0.1:{}", self.port)
+        let scheme = if self.use_https { "https" } else { "http" };
+        format!("{scheme}://127.0.0.1:{}", self.port)
     }
 
     pub fn mark_intentional_shutdown(&self) {
@@ -149,6 +151,8 @@ impl LanguageServerHandle {
                 match start_language_server(ls_binary.clone(), &host_bridge_url, &host_bridge_token).await {
                     Ok(new_ls) => {
                         let new_port = new_ls.port;
+                        let new_https = new_ls.use_https;
+                        let new_base = new_ls.base_url();
                         let new_csrf = new_ls.csrf_token.clone();
                         // Move child into shared slot so Drop of `new_ls` won't kill it
                         let taken_child = new_ls.child.lock().ok().and_then(|mut g| g.take());
@@ -156,8 +160,8 @@ impl LanguageServerHandle {
                         if let Ok(mut g) = child_arc.lock() {
                             *g = taken_child;
                         }
-                        if let Ok(tok) = mint_bootstrap_token_with_retry(new_port, &new_csrf).await {
-                            let new_url = format!("https://127.0.0.1:{new_port}/#t={tok}");
+                        if let Ok(tok) = mint_bootstrap_token_with_retry(new_port, new_https, &new_csrf).await {
+                            let new_url = format!("{new_base}/#t={tok}");
                             let _ = proxy.send_event(UserEvent::NavigateMain(new_url));
                         }
                     }
@@ -358,6 +362,8 @@ pub async fn start_language_server(
         "antigravity",
         "--https_server_port",
         "0",
+        "--http_server_port",
+        "0",
         "--app_data_dir",
         "antigravity",
         "--api_server_url",
@@ -418,7 +424,7 @@ pub async fn start_language_server(
     let stderr = child.stderr.take();
 
     let port_re = Arc::new(
-        Regex::new(r"(?i)listening on \w+ port at (\d+) for HTTP(S)?\b")
+        Regex::new(r"(?i)listening on \w+ port at (\d+) for (HTTPS?)\b")
             .expect("valid port regex"),
     );
     let auth_re = Arc::new(
@@ -426,14 +432,14 @@ pub async fn start_language_server(
             .expect("valid auth regex"),
     );
 
-    let (port_tx, port_rx) = oneshot::channel::<u16>();
+    let (port_tx, port_rx) = oneshot::channel::<(u16, bool)>();
     let port_tx = Arc::new(Mutex::new(Some(port_tx)));
 
     let spawn_reader = |stream_opt: Option<_>,
                         is_err: bool,
                         port_re: Arc<Regex>,
                         auth_re: Arc<Regex>,
-                        port_tx: Arc<Mutex<Option<oneshot::Sender<u16>>>>,
+                        port_tx: Arc<Mutex<Option<oneshot::Sender<(u16, bool)>>>>,
                         log_file: Arc<Mutex<Option<fs::File>>>| {
         if let Some(stream) = stream_opt {
             tokio::spawn(async move {
@@ -448,9 +454,13 @@ pub async fn start_language_server(
                     if let Some(caps) = port_re.captures(&line) {
                         if let Some(m) = caps.get(1) {
                             if let Ok(p) = m.as_str().parse::<u16>() {
+                                let is_https = caps
+                                    .get(2)
+                                    .map(|s| s.as_str().eq_ignore_ascii_case("https"))
+                                    .unwrap_or(false);
                                 if let Ok(mut tx_guard) = port_tx.lock() {
                                     if let Some(tx) = tx_guard.take() {
-                                        let _ = tx.send(p);
+                                        let _ = tx.send((p, is_https));
                                     }
                                 }
                             }
@@ -493,9 +503,13 @@ pub async fn start_language_server(
                 if let Some(caps) = port_re2.captures(&line) {
                     if let Some(m) = caps.get(1) {
                         if let Ok(p) = m.as_str().parse::<u16>() {
+                            let is_https = caps
+                                .get(2)
+                                .map(|s| s.as_str().eq_ignore_ascii_case("https"))
+                                .unwrap_or(false);
                             if let Ok(mut tx_guard) = port_tx2.lock() {
                                 if let Some(tx) = tx_guard.take() {
-                                    let _ = tx.send(p);
+                                    let _ = tx.send((p, is_https));
                                 }
                             }
                         }
@@ -512,8 +526,8 @@ pub async fn start_language_server(
     }
 
     let child_arc = Arc::new(Mutex::new(Some(child)));
-    let port = match tokio::time::timeout(Duration::from_secs(LS_STARTUP_TIMEOUT_SECS), port_rx).await {
-        Ok(Ok(p)) => p,
+    let (port, use_https) = match tokio::time::timeout(Duration::from_secs(LS_STARTUP_TIMEOUT_SECS), port_rx).await {
+        Ok(Ok(pair)) => pair,
         Ok(Err(_)) => {
             if let Ok(mut g) = child_arc.lock() {
                 if let Some(mut c) = g.take() {
@@ -540,6 +554,7 @@ pub async fn start_language_server(
 
     Ok(LanguageServerHandle {
         port,
+        use_https,
         csrf_token,
         binary_path: ls_binary,
         log_path,
@@ -554,8 +569,13 @@ struct MintResponse {
     bootstrap_token: String,
 }
 
-pub async fn mint_bootstrap_token_with_retry(port: u16, csrf_token: &str) -> Result<String, String> {
-    let url = format!("https://127.0.0.1:{port}/auth/mint");
+pub async fn mint_bootstrap_token_with_retry(
+    port: u16,
+    use_https: bool,
+    csrf_token: &str,
+) -> Result<String, String> {
+    let scheme = if use_https { "https" } else { "http" };
+    let url = format!("{scheme}://127.0.0.1:{port}/auth/mint");
     let client = reqwest::Client::builder()
         .danger_accept_invalid_certs(true)
         .timeout(Duration::from_secs(MINT_ATTEMPT_TIMEOUT_SECS))

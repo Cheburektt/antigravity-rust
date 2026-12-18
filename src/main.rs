@@ -584,7 +584,7 @@ fn run_self_test(cli: &CliArgs) -> i32 {
         // 4) Spawn real language_server.exe, wait for HTTPS port, and mint real bootstrap token!
         let ls = start_language_server(ls_bin, &hb.url, &hb.token).await?;
         println!("LS_PORT={}", ls.port);
-        let bootstrap = mint_bootstrap_token_with_retry(ls.port, &ls.csrf_token).await?;
+        let bootstrap = mint_bootstrap_token_with_retry(ls.port, ls.use_https, &ls.csrf_token).await?;
         println!("BOOTSTRAP_TOKEN_LEN={}", bootstrap.len());
 
         // Clean shutdown
@@ -691,7 +691,7 @@ fn main() {
             let res: Result<(HostBridgeHandle, LanguageServerHandle, String), String> = async {
                 let hb = start_host_bridge().await?;
                 let ls = start_language_server(ls_bin_bg, &hb.url, &hb.token).await?;
-                let token = mint_bootstrap_token_with_retry(ls.port, &ls.csrf_token).await?;
+                let token = mint_bootstrap_token_with_retry(ls.port, ls.use_https, &ls.csrf_token).await?;
                 let url = format!("{}/#t={token}", ls.base_url());
                 Ok((hb, ls, url))
             }
@@ -901,7 +901,7 @@ fn main() {
     builder = builder
         .with_on_page_load_handler(move |event, url| {
             if matches!(event, PageLoadEvent::Finished)
-                && url.starts_with("https://127.0.0.1:")
+                && (url.starts_with("http://127.0.0.1:") || url.starts_with("https://127.0.0.1:"))
                 && !load_settle_flag.swap(true, Ordering::SeqCst)
             {
                 let p = load_settle_proxy.clone();
