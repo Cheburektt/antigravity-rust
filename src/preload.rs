@@ -1,5 +1,5 @@
 /// Preload JavaScript injected into the main WebView2 before any page script executes.
-/// Implements the complete Antigravity 2.39.0 `window.*` host contract bridged to Rust
+/// Implements the complete Antigravity 2.43.0 `window.*` host contract bridged to Rust
 /// over `window.__wry_ipc.postMessage(...)`.
 pub const PRELOAD_JS: &str = r#"
 (function () {
@@ -85,7 +85,7 @@ pub const PRELOAD_JS: &str = r#"
 
   // Expose internal helper so future Stage-2 addons (e.g. Qusa Custom UI) can hook cleanly
   window.__agyRustBridge = {
-    version: '2.39.0-rust',
+    version: '2.43.0-rust',
     invoke,
     send,
     subscribe,
@@ -227,7 +227,7 @@ pub const PRELOAD_JS: &str = r#"
     respondWebviewDeviceChooser: (resp) => invoke('webview:device-chooser-response', resp),
     getWebviewMemoryUsage: () => Promise.resolve({}),
     executeJavaScriptInIsolatedWorld: (id, worldId, code) => invoke('webview:execute-js-isolated-world', id, worldId, code),
-    scriptJailProtocol: 'agy-script-jail',
+    scriptJailProtocol: 2,
     listWebviewFrames: () => Promise.resolve([]),
     executeJavaScriptInFrameIsolatedWorld: () => Promise.resolve(null),
     runScriptInJail: () => Promise.resolve({ ok: false, error: 'not implemented' }),

@@ -4,10 +4,10 @@
 
 # Antigravity Rust
 
-**Нативный клиент для Google Antigravity 2.42.0 на Rust + WebView2 (без Electron)**  
-*Lightweight native desktop host for Google Antigravity 2.42.0 built with Rust + WebView2 (Windows)*
+**Нативный клиент для Google Antigravity 2.43.0 на Rust + WebView2 (без Electron)**  
+*Lightweight native desktop host for Google Antigravity 2.43.0 built with Rust + WebView2 (Windows)*
 
-[![Version](https://img.shields.io/badge/Antigravity-v2.42.0-3b82f6?style=for-the-badge)](https://github.com/Cheburektt/antigravity-rust/releases)
+[![Version](https://img.shields.io/badge/Antigravity-v2.43.0-3b82f6?style=for-the-badge)](https://github.com/Cheburektt/antigravity-rust/releases)
 [![Rust](https://img.shields.io/badge/Rust-Native%20Win32-orange?style=for-the-badge&logo=rust)](https://www.rust-lang.org/)
 [![Platform](https://img.shields.io/badge/Windows-10%20%2F%2011%20x64-0078D6?style=for-the-badge&logo=windows)](https://github.com/Cheburektt/antigravity-rust/releases)
 [![License: MIT](https://img.shields.io/badge/License-MIT-22c55e?style=for-the-badge)](LICENSE)
@@ -143,7 +143,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\build-installer.ps1
 
 ## 🇬🇧 English
 
-**Antigravity Rust** is a lightweight native Windows desktop host for **Google Antigravity v2.42.0**, written in **Rust + WebView2 (`tao` + `wry`)** to replace the heavy Electron shell (`Antigravity.exe`) while keeping the official `language_server.exe` backend completely untouched.
+**Antigravity Rust** is a lightweight native Windows desktop host for **Google Antigravity v2.43.0**, written in **Rust + WebView2 (`tao` + `wry`)** to replace the heavy Electron shell (`Antigravity.exe`) while keeping the official `language_server.exe` backend completely untouched.
 
 > **Disclaimer:** This repository and its releases do **not** include any proprietary Google binaries (`language_server.exe`). You must have official Google Antigravity installed; Antigravity Rust automatically detects and launches its `language_server.exe`.
 
